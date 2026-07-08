@@ -1,4 +1,4 @@
-use crate::db::Db;
+use crate::db::{rebind, Db};
 use crate::error::DbError;
 use crate::user::valid_username;
 
@@ -39,9 +39,10 @@ impl Db {
         } else {
             "public"
         };
-        let res = sqlx::query(
+        let res = sqlx::query(&rebind(
             "INSERT INTO repos (owner_id, name, visibility, created_at) VALUES (?, ?, ?, ?)",
-        )
+            self.kind,
+        ))
         .bind(owner_id)
         .bind(name)
         .bind(vis)
@@ -54,19 +55,23 @@ impl Db {
             return Err(DbError::Conflict);
         }
         res?;
-        let owner = sqlx::query_as::<_, (String,)>("SELECT username FROM users WHERE id = ?")
-            .bind(owner_id)
-            .fetch_one(&self.pool)
-            .await?
-            .0;
+        let owner = sqlx::query_as::<_, (String,)>(&rebind(
+            "SELECT username FROM users WHERE id = ?",
+            self.kind,
+        ))
+        .bind(owner_id)
+        .fetch_one(&self.pool)
+        .await?
+        .0;
         self.find_repo(&owner, name).await?.ok_or(DbError::Conflict)
     }
 
     pub async fn list_repos(&self) -> Result<Vec<RepoRef>, DbError> {
-        let rows = sqlx::query_as::<_, (String, String)>(
+        let rows = sqlx::query_as::<_, (String, String)>(&rebind(
             "SELECT u.username, r.name FROM repos r JOIN users u ON u.id = r.owner_id \
              ORDER BY u.username, r.name",
-        )
+            self.kind,
+        ))
         .fetch_all(&self.pool)
         .await?;
         Ok(rows
@@ -76,11 +81,12 @@ impl Db {
     }
 
     pub async fn find_repo(&self, owner: &str, name: &str) -> Result<Option<Repo>, DbError> {
-        let row = sqlx::query_as::<_, (i64, i64, String, String, String)>(
+        let row = sqlx::query_as::<_, (i64, i64, String, String, String)>(&rebind(
             "SELECT r.id, r.owner_id, u.username, r.name, r.visibility \
              FROM repos r JOIN users u ON u.id = r.owner_id \
              WHERE u.username = ? AND r.name = ?",
-        )
+            self.kind,
+        ))
         .bind(owner)
         .bind(name)
         .fetch_optional(&self.pool)
@@ -98,6 +104,7 @@ impl Db {
 #[cfg(test)]
 mod tests {
     use crate::db::tests::mem_db;
+    use crate::session::SessionStore;
 
     #[tokio::test]
     async fn create_find_and_list_repos() {
@@ -133,5 +140,46 @@ mod tests {
             db.create_repo(a.id, "bad/name", "public").await,
             Err(crate::DbError::InvalidName)
         ));
+    }
+
+    // Proves the ? -> $N rebind (db::rebind) actually works against a real
+    // postgres server, where sqlx's Any driver does not rewrite placeholders
+    // itself. Runs only when GITFEE_TEST_DATABASE_URL is set, else skips.
+    #[tokio::test]
+    async fn postgres_roundtrip_when_available() {
+        let Ok(url) = std::env::var("GITFEE_TEST_DATABASE_URL") else {
+            eprintln!("skipping: set GITFEE_TEST_DATABASE_URL to run");
+            return;
+        };
+        let db = crate::db::Db::connect(&url).await.unwrap();
+
+        let suffix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let username = format!("pguser{suffix}");
+        let reponame = format!("pgrepo{suffix}");
+
+        let user = db
+            .create_user(&username, "pg@e.co", "s3cret")
+            .await
+            .unwrap();
+        assert_eq!(user.username, username);
+
+        let repo = db
+            .create_repo(user.id, &reponame, "public")
+            .await
+            .unwrap();
+        assert_eq!(repo.owner, username);
+        assert_eq!(repo.name, reponame);
+
+        let found = db.find_repo(&username, &reponame).await.unwrap().unwrap();
+        assert_eq!(found.id, repo.id);
+
+        let store = crate::session::SqlSessions::new(&db);
+        let token = store.create(user.id, 3600).await.unwrap();
+        assert_eq!(store.user_id(&token).await.unwrap(), Some(user.id));
+        store.revoke(&token).await.unwrap();
+        assert_eq!(store.user_id(&token).await.unwrap(), None);
     }
 }

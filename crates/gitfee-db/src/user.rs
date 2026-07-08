@@ -1,9 +1,10 @@
-use crate::db::Db;
+use crate::db::{rebind, Db};
 use crate::error::DbError;
 use argon2::Argon2;
 use argon2::password_hash::{
     PasswordHash, PasswordHasher, PasswordVerifier, SaltString, rand_core::OsRng,
 };
+use std::sync::OnceLock;
 
 #[derive(Debug, Clone)]
 pub struct User {
@@ -47,6 +48,17 @@ fn verify_password(password: &str, hash: &str) -> bool {
     }
 }
 
+// A fixed hash to burn argon2 time against when there is no real user row,
+// so a missing username costs the same as a wrong password (no timing leak
+// of username existence). Computed once per process.
+static DUMMY_HASH: OnceLock<String> = OnceLock::new();
+
+fn dummy_hash() -> &'static str {
+    DUMMY_HASH.get_or_init(|| {
+        hash_password("gitfee-dummy-password-for-timing").expect("dummy hash must succeed")
+    })
+}
+
 impl Db {
     pub async fn create_user(
         &self,
@@ -58,9 +70,10 @@ impl Db {
             return Err(DbError::InvalidName);
         }
         let hash = hash_password(password)?;
-        let res = sqlx::query(
+        let res = sqlx::query(&rebind(
             "INSERT INTO users (username, email, password_hash, created_at) VALUES (?, ?, ?, ?)",
-        )
+            self.kind,
+        ))
         .bind(username)
         .bind(email)
         .bind(&hash)
@@ -79,9 +92,10 @@ impl Db {
     }
 
     pub async fn verify_login(&self, username: &str, password: &str) -> Result<User, DbError> {
-        let row = sqlx::query_as::<_, (i64, String, String, String)>(
+        let row = sqlx::query_as::<_, (i64, String, String, String)>(&rebind(
             "SELECT id, username, email, password_hash FROM users WHERE username = ?",
-        )
+            self.kind,
+        ))
         .bind(username)
         .fetch_optional(&self.pool)
         .await?;
@@ -91,14 +105,20 @@ impl Db {
                 username,
                 email,
             }),
-            _ => Err(DbError::BadCredentials),
+            _ => {
+                // burn the same argon2 cost on a miss (unknown user or bad
+                // password) so response timing does not leak user existence
+                let _ = verify_password(password, dummy_hash());
+                Err(DbError::BadCredentials)
+            }
         }
     }
 
     pub async fn find_user(&self, id: i64) -> Result<Option<User>, DbError> {
-        let row = sqlx::query_as::<_, (i64, String, String)>(
+        let row = sqlx::query_as::<_, (i64, String, String)>(&rebind(
             "SELECT id, username, email FROM users WHERE id = ?",
-        )
+            self.kind,
+        ))
         .bind(id)
         .fetch_optional(&self.pool)
         .await?;
@@ -110,9 +130,10 @@ impl Db {
     }
 
     pub async fn find_user_by_name(&self, username: &str) -> Result<Option<User>, DbError> {
-        let row = sqlx::query_as::<_, (i64, String, String)>(
+        let row = sqlx::query_as::<_, (i64, String, String)>(&rebind(
             "SELECT id, username, email FROM users WHERE username = ?",
-        )
+            self.kind,
+        ))
         .bind(username)
         .fetch_optional(&self.pool)
         .await?;

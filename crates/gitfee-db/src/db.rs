@@ -14,6 +14,29 @@ pub struct Db {
     pub(crate) kind: Backend,
 }
 
+/// Rewrites `?` placeholders to `$1, $2, ...` for postgres. sqlx's `Any`
+/// driver does not do this rewrite itself, so every parameterized query
+/// must be passed through this before use. sqlite is left unchanged since
+/// it accepts `?` natively. Assumes no `?` appears inside string literals
+/// in our SQL, which holds for all queries in this crate.
+pub(crate) fn rebind(sql: &str, kind: Backend) -> String {
+    if kind == Backend::Sqlite {
+        return sql.to_string();
+    }
+    let mut out = String::with_capacity(sql.len() + 8);
+    let mut n = 0u32;
+    for ch in sql.chars() {
+        if ch == '?' {
+            n += 1;
+            out.push('$');
+            out.push_str(&n.to_string());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 impl Db {
     /// Connect from a url (e.g. `sqlite://./data/gitfee.db`, `sqlite::memory:`,
     /// `postgres://...`) and apply the schema.

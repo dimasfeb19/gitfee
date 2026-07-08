@@ -1,4 +1,4 @@
-use crate::db::Db;
+use crate::db::{rebind, Backend, Db};
 use crate::error::DbError;
 use async_trait::async_trait;
 use rand::RngCore;
@@ -36,11 +36,15 @@ pub trait SessionStore: Send + Sync {
 
 pub struct SqlSessions {
     pool: AnyPool,
+    kind: Backend,
 }
 
 impl SqlSessions {
     pub fn new(db: &Db) -> SqlSessions {
-        SqlSessions { pool: db.pool.clone() }
+        SqlSessions {
+            pool: db.pool.clone(),
+            kind: db.kind,
+        }
     }
 }
 
@@ -50,9 +54,10 @@ impl SessionStore for SqlSessions {
         let raw = gen_token();
         let hash = hash_token(&raw);
         let created = now();
-        sqlx::query(
+        sqlx::query(&rebind(
             "INSERT INTO sessions (token_hash, user_id, expires_at, created_at) VALUES (?, ?, ?, ?)",
-        )
+            self.kind,
+        ))
         .bind(&hash)
         .bind(user_id)
         .bind(created + ttl_secs)
@@ -64,9 +69,10 @@ impl SessionStore for SqlSessions {
 
     async fn user_id(&self, raw_token: &str) -> Result<Option<i64>, DbError> {
         let hash = hash_token(raw_token);
-        let row = sqlx::query_as::<_, (i64, i64)>(
+        let row = sqlx::query_as::<_, (i64, i64)>(&rebind(
             "SELECT user_id, expires_at FROM sessions WHERE token_hash = ?",
-        )
+            self.kind,
+        ))
         .bind(&hash)
         .fetch_optional(&self.pool)
         .await?;
@@ -74,7 +80,7 @@ impl SessionStore for SqlSessions {
             Some((uid, exp)) if exp > now() => Ok(Some(uid)),
             Some(_) => {
                 // expired: best-effort cleanup, then miss
-                let _ = sqlx::query("DELETE FROM sessions WHERE token_hash = ?")
+                let _ = sqlx::query(&rebind("DELETE FROM sessions WHERE token_hash = ?", self.kind))
                     .bind(&hash)
                     .execute(&self.pool)
                     .await;
@@ -86,7 +92,7 @@ impl SessionStore for SqlSessions {
 
     async fn revoke(&self, raw_token: &str) -> Result<(), DbError> {
         let hash = hash_token(raw_token);
-        sqlx::query("DELETE FROM sessions WHERE token_hash = ?")
+        sqlx::query(&rebind("DELETE FROM sessions WHERE token_hash = ?", self.kind))
             .bind(&hash)
             .execute(&self.pool)
             .await?;
