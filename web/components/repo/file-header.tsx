@@ -1,11 +1,12 @@
 "use client";
 
+import Link from "next/link";
 import { ChevronDown, Code2, Download, Pencil } from "lucide-react";
 import { CopyButton } from "@/components/ui/copy-button";
 
 /**
  * File header: Code/Blame tabs, line/LOC/size stats, and the
- * action cluster. Raw/Copy/Download are wired; Blame + Edit are decorative
+ * action cluster. Raw/Copy/Download/Edit are wired; Blame is decorative
  * (no backend). The `<>` button toggles the Symbols panel.
  */
 export function FileHeader({
@@ -17,6 +18,7 @@ export function FileHeader({
   symbolsOpen,
   onToggleSymbols,
   filename,
+  editHref,
 }: {
   lines: number;
   loc: number;
@@ -26,6 +28,7 @@ export function FileHeader({
   symbolsOpen: boolean;
   onToggleSymbols: () => void;
   filename: string;
+  editHref: string;
 }) {
   return (
     <div className="flex flex-wrap items-center gap-3 border-b border-border px-3 py-2">
@@ -70,14 +73,15 @@ export function FileHeader({
           >
             <Download className="size-4" />
           </a>
-          <span
-            aria-disabled="true"
-            title="Editing is not implemented yet"
-            className="flex h-8 items-center gap-1 px-2 text-muted"
+          <Link
+            href={editHref}
+            title="Edit this file"
+            aria-label="Edit this file"
+            className="flex h-8 items-center gap-1 px-2 text-muted hover:bg-surface-secondary hover:text-foreground"
           >
             <Pencil className="size-4" />
             <ChevronDown className="size-3.5" />
-          </span>
+          </Link>
         </div>
         <button
           type="button"

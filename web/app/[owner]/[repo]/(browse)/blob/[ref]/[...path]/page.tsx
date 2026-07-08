@@ -95,6 +95,10 @@ export default async function BlobPage({
         sizeLabel={formatBytes(blob.size)}
         rawHref={rawHref(owner, repo, ref, filePath)}
         content={blob.content}
+        editHref={`/${owner}/${repo}/edit/${encodeURIComponent(ref)}/${filePath
+          .split("/")
+          .map(encodeURIComponent)
+          .join("/")}`}
         initialSymbolsOpen={initialSymbolsOpen}
       />,
     );

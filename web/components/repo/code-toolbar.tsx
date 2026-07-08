@@ -30,7 +30,7 @@ export function CodeToolbar({
       </span>
       <div className="ml-auto flex items-center gap-2">
         <GoToFile owner={owner} repo={repo} refName={current} />
-        <AddFileMenu />
+        <AddFileMenu owner={owner} repo={repo} refName={current} dirPath="" />
         <CloneDropdown url={cloneUrl} />
       </div>
     </div>

@@ -6,7 +6,17 @@ import { AddFileMenu } from "@/components/repo/add-file-menu";
 
 /** "Add file" + "..." directory actions on the tree page (mostly placeholder;
  *  Copy path / Copy permalink actually work). */
-export function DirActions({ path }: { path: string }) {
+export function DirActions({
+  owner,
+  repo,
+  refName,
+  path,
+}: {
+  owner: string;
+  repo: string;
+  refName: string;
+  path: string;
+}) {
   const onAction = (key: string) => {
     if (key === "copy-path") {
       navigator.clipboard?.writeText(path).catch(() => {});
@@ -18,7 +28,7 @@ export function DirActions({ path }: { path: string }) {
 
   return (
     <div className="flex items-center gap-2">
-      <AddFileMenu />
+      <AddFileMenu owner={owner} repo={repo} refName={refName} dirPath={path} />
       <Dropdown>
         <Button variant="outline" size="sm" aria-label="More options">
           <MoreHorizontal className="size-4" />

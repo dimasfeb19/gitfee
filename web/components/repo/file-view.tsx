@@ -20,6 +20,7 @@ export function FileView({
   sizeLabel,
   rawHref,
   content,
+  editHref,
   initialSymbolsOpen = true,
 }: {
   commitBar: React.ReactNode;
@@ -30,6 +31,7 @@ export function FileView({
   sizeLabel: string;
   rawHref: string;
   content: string;
+  editHref: string;
   /** Server-read cookie value so SSR and the first client render agree. */
   initialSymbolsOpen?: boolean;
 }) {
@@ -53,6 +55,7 @@ export function FileView({
             sizeLabel={sizeLabel}
             rawHref={rawHref}
             content={content}
+            editHref={editHref}
             filename={filename}
             symbolsOpen={symbolsOpen}
             onToggleSymbols={() => setSymbols(!symbolsOpen)}

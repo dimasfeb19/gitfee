@@ -57,7 +57,7 @@ export default async function TreePage({
         rootEntries={rootEntries}
         currentPath={dirPath}
         breadcrumb={<PathBreadcrumbs owner={owner} repo={repo} refName={ref} path={dirPath} />}
-        actions={<DirActions path={dirPath} />}
+        actions={<DirActions owner={owner} repo={repo} refName={ref} path={dirPath} />}
         initialCollapsed={initialCollapsed}
       >
         <div className="overflow-hidden rounded-[var(--radius)] border border-border">
