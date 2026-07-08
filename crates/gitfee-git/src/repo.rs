@@ -303,6 +303,9 @@ impl Repo {
                 if entry.id().to_string() != expected {
                     return Err(GitError::Conflict);
                 }
+                if target_path != fp && tree.get_path(std::path::Path::new(target_path)).is_ok() {
+                    return Err(GitError::Conflict);
+                }
             }
             (None, None) => {
                 if let Some(tree) = base_tree.as_ref()
@@ -343,6 +346,9 @@ impl Repo {
 
         let sig = git2::Signature::now(author_name, author_email)?;
         let parents: Vec<&git2::Commit> = parent.iter().collect();
+        // Last-writer-wins: the ref update is not a compare-and-swap against the
+        // tip. The base_sha check above guards a stale editor over time, not two
+        // concurrent in-flight commits.
         let oid = repo.commit(Some(&ref_name), &sig, &sig, message, &tree, &parents)?;
         Ok(oid.to_string())
     }
@@ -705,6 +711,18 @@ mod tests {
         repo.commit_file("main", "src/app.rs", Some("src/main.rs"), b"fn main() {}\n", Some(&base), "rename", "T", "t@e").unwrap();
         assert!(repo.blob("main", "src/app.rs").is_ok());
         assert!(matches!(repo.blob("main", "src/main.rs"), Err(crate::GitError::PathNotFound)));
+    }
+
+    #[test]
+    fn commit_file_rename_onto_existing_conflicts() {
+        let fx = FixtureRepo::simple("alice", "beta");
+        let repo = Store::new(fx.root()).open("alice", "beta").unwrap();
+        let base = repo.blob("main", "src/main.rs").unwrap().sha;
+        // renaming src/main.rs onto the existing README.md must not clobber it
+        let r = repo.commit_file("main", "README.md", Some("src/main.rs"), b"x", Some(&base), "m", "T", "t@e");
+        assert!(matches!(r, Err(crate::GitError::Conflict)));
+        // the original file is untouched
+        assert!(repo.blob("main", "src/main.rs").is_ok());
     }
 
     #[test]
