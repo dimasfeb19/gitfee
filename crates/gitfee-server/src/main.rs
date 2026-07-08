@@ -3,7 +3,7 @@ mod git_http;
 mod handlers;
 
 use gitfee_git::Store;
-use handlers::{AppState, router};
+use handlers::{AppState, WebCommitConfig, router};
 use std::sync::Arc;
 
 #[tokio::main]
@@ -18,7 +18,11 @@ async fn main() {
             .map(|v| git_http::parse_bool(&v))
             .unwrap_or(true),
     };
-    let state = AppState { store: Arc::new(Store::new(repos_root)), push };
+    let web_commit = WebCommitConfig {
+        name: std::env::var("GITFEE_WEB_AUTHOR_NAME").unwrap_or_else(|_| "gitfee-web".into()),
+        email: std::env::var("GITFEE_WEB_AUTHOR_EMAIL").unwrap_or_else(|_| "web@gitfee.local".into()),
+    };
+    let state = AppState { store: Arc::new(Store::new(repos_root)), push, web_commit };
     let app = router(state);
 
     let listener = tokio::net::TcpListener::bind(&addr).await.unwrap();

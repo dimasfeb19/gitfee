@@ -95,7 +95,7 @@ fn unauthorized() -> Response {
 // with `?`/`if let Err` composition in `get_info_refs`); boxing it would just
 // move the allocation, not remove it, so the size lint is suppressed here.
 #[allow(clippy::result_large_err)]
-fn check_push_auth(cfg: &PushConfig, headers: &HeaderMap) -> Result<(), Response> {
+pub(crate) fn check_push_auth(cfg: &PushConfig, headers: &HeaderMap) -> Result<(), Response> {
     if cfg.token.is_empty() {
         return Err((StatusCode::FORBIDDEN, "push is not enabled").into_response());
     }
@@ -318,7 +318,7 @@ async fn post_receive_pack(
 #[cfg(test)]
 mod tests {
     use super::PushConfig;
-    use crate::handlers::AppState;
+    use crate::handlers::{AppState, WebCommitConfig};
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
     use gitfee_git::Store;
@@ -352,14 +352,22 @@ mod tests {
 
     fn app_with_seed(tmp: &tempfile::TempDir) -> axum::Router {
         seed(tmp.path(), "demo", "hello");
-        let state = AppState { store: Arc::new(Store::new(tmp.path())), push: PushConfig::disabled() };
+        let state = AppState {
+            store: Arc::new(Store::new(tmp.path())),
+            push: PushConfig::disabled(),
+            web_commit: WebCommitConfig::test(),
+        };
         crate::handlers::router(state)
     }
 
     fn app_push_enabled(tmp: &tempfile::TempDir, create: bool) -> axum::Router {
         seed(tmp.path(), "demo", "hello");
         let push = crate::git_http::PushConfig { user: "alice".into(), token: "s3cret".into(), create };
-        let state = AppState { store: std::sync::Arc::new(Store::new(tmp.path())), push };
+        let state = AppState {
+            store: std::sync::Arc::new(Store::new(tmp.path())),
+            push,
+            web_commit: WebCommitConfig::test(),
+        };
         crate::handlers::router(state)
     }
 
@@ -609,7 +617,11 @@ mod tests {
     async fn serve_seeded() -> (std::net::SocketAddr, tempfile::TempDir) {
         let tmp = tempfile::TempDir::new().unwrap();
         seed(tmp.path(), "demo", "hello");
-        let state = AppState { store: Arc::new(Store::new(tmp.path())), push: PushConfig::disabled() };
+        let state = AppState {
+            store: Arc::new(Store::new(tmp.path())),
+            push: PushConfig::disabled(),
+            web_commit: WebCommitConfig::test(),
+        };
         let app = crate::handlers::router(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -719,7 +731,11 @@ mod tests {
             token: token.into(),
             create,
         };
-        let state = AppState { store: std::sync::Arc::new(Store::new(tmp.path())), push };
+        let state = AppState {
+            store: std::sync::Arc::new(Store::new(tmp.path())),
+            push,
+            web_commit: WebCommitConfig::test(),
+        };
         let app = crate::handlers::router(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();

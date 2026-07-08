@@ -1,15 +1,32 @@
 use crate::error::ApiError;
-use crate::git_http::PushConfig;
+use crate::git_http::{check_push_auth, PushConfig};
 use axum::extract::{Path, Query, State};
-use axum::{Json, Router, routing::get};
-use gitfee_git::{BlobContent, CommitDetail, CommitInfo, RepoRef, RepoSummary, Store, TreeEntry};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::{Json, Router, routing::{get, put}};
+use gitfee_git::{BlobContent, CommitDetail, CommitInfo, GitError, RepoRef, RepoSummary, Store, TreeEntry};
 use serde::Deserialize;
+use serde_json::json;
 use std::sync::Arc;
+
+#[derive(Clone)]
+pub struct WebCommitConfig {
+    pub name: String,
+    pub email: String,
+}
+
+#[cfg(test)]
+impl WebCommitConfig {
+    pub fn test() -> Self {
+        WebCommitConfig { name: "gitfee-web".into(), email: "web@gitfee.local".into() }
+    }
+}
 
 #[derive(Clone)]
 pub struct AppState {
     pub store: Arc<Store>,
     pub push: PushConfig,
+    pub web_commit: WebCommitConfig,
 }
 
 pub fn router(state: AppState) -> Router {
@@ -21,6 +38,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/repos/{owner}/{repo}/blob/{ref}/{*path}", get(blob))
         .route("/api/repos/{owner}/{repo}/commits/{ref}", get(commits))
         .route("/api/repos/{owner}/{repo}/commit/{sha}", get(commit_detail))
+        .route("/api/repos/{owner}/{repo}/contents/{ref}/{*path}", put(put_contents))
         .merge(crate::git_http::routes())
         .with_state(state)
 }
@@ -95,6 +113,57 @@ async fn commit_detail(
     Ok(Json(r.commit_detail(&sha)?))
 }
 
+#[derive(Deserialize)]
+struct CommitFileRequest {
+    message: String,
+    content: String,
+    #[serde(default)]
+    base_sha: Option<String>,
+    #[serde(default)]
+    from_path: Option<String>,
+}
+
+fn commit_error(code: StatusCode, slug: &str) -> Response {
+    (code, Json(json!({ "error": slug }))).into_response()
+}
+
+async fn put_contents(
+    State(state): State<AppState>,
+    Path((owner, repo, r#ref, path)): Path<(String, String, String, String)>,
+    headers: HeaderMap,
+    Json(req): Json<CommitFileRequest>,
+) -> Response {
+    if let Err(resp) = check_push_auth(&state.push, &headers) {
+        return resp;
+    }
+    let opened = match state.store.open(&owner, &repo) {
+        Ok(r) => r,
+        Err(_) => return commit_error(StatusCode::NOT_FOUND, "repo_not_found"),
+    };
+    let created = req.base_sha.is_none();
+    match opened.commit_file(
+        &r#ref,
+        &path,
+        req.from_path.as_deref(),
+        req.content.as_bytes(),
+        req.base_sha.as_deref(),
+        &req.message,
+        &state.web_commit.name,
+        &state.web_commit.email,
+    ) {
+        Ok(sha) => {
+            let code = if created { StatusCode::CREATED } else { StatusCode::OK };
+            (code, Json(json!({ "sha": sha, "path": path }))).into_response()
+        }
+        Err(GitError::Conflict) => commit_error(StatusCode::CONFLICT, "conflict"),
+        Err(GitError::PathNotFound | GitError::RefNotFound | GitError::RepoNotFound) => {
+            commit_error(StatusCode::NOT_FOUND, "not_found")
+        }
+        Err(GitError::InvalidName) => commit_error(StatusCode::BAD_REQUEST, "invalid_name"),
+        Err(_) => commit_error(StatusCode::INTERNAL_SERVER_ERROR, "internal"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -113,7 +182,11 @@ mod tests {
     async fn get_repos_returns_seeded_list() {
         let tmp = tempfile::TempDir::new().unwrap();
         seed(tmp.path(), "alice", "beta");
-        let state = AppState { store: Arc::new(Store::new(tmp.path())), push: PushConfig::disabled() };
+        let state = AppState {
+            store: Arc::new(Store::new(tmp.path())),
+            push: PushConfig::disabled(),
+            web_commit: WebCommitConfig::test(),
+        };
 
         let res = router(state)
             .oneshot(Request::builder().uri("/api/repos").body(Body::empty()).unwrap())
@@ -161,7 +234,11 @@ mod tests {
     async fn summary_tree_blob_commits_endpoints() {
         let tmp = tempfile::TempDir::new().unwrap();
         seed_with_commit(tmp.path(), "alice", "beta");
-        let state = AppState { store: Arc::new(Store::new(tmp.path())), push: PushConfig::disabled() };
+        let state = AppState {
+            store: Arc::new(Store::new(tmp.path())),
+            push: PushConfig::disabled(),
+            web_commit: WebCommitConfig::test(),
+        };
         let app = || router(state.clone());
 
         let (s, j) = get(app(), "/api/repos/alice/beta").await;
@@ -187,7 +264,11 @@ mod tests {
     #[tokio::test]
     async fn error_body_is_json() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let state = AppState { store: Arc::new(Store::new(tmp.path())), push: PushConfig::disabled() };
+        let state = AppState {
+            store: Arc::new(Store::new(tmp.path())),
+            push: PushConfig::disabled(),
+            web_commit: WebCommitConfig::test(),
+        };
 
         let (s, j) = get(router(state), "/api/repos/alice/ghost").await;
         assert_eq!(s, StatusCode::NOT_FOUND);
@@ -199,8 +280,11 @@ mod tests {
     async fn commit_detail_endpoint() {
         let tmp = tempfile::TempDir::new().unwrap();
         seed_with_commit(tmp.path(), "alice", "beta");
-        let state =
-            AppState { store: Arc::new(Store::new(tmp.path())), push: PushConfig::disabled() };
+        let state = AppState {
+            store: Arc::new(Store::new(tmp.path())),
+            push: PushConfig::disabled(),
+            web_commit: WebCommitConfig::test(),
+        };
 
         // resolve the commit sha via the commits endpoint
         let (_s, list) = get(router(state.clone()), "/api/repos/alice/beta/commits/main").await;
@@ -214,5 +298,71 @@ mod tests {
 
         let (s, _) = get(router(state), "/api/repos/alice/beta/commit/deadbeef").await;
         assert_eq!(s, StatusCode::NOT_FOUND);
+    }
+
+    async fn put_json(app: Router, uri: &str, auth: Option<&str>, body: serde_json::Value) -> StatusCode {
+        let mut req = Request::builder().method("PUT").uri(uri).header("content-type", "application/json");
+        if let Some(a) = auth {
+            use base64::{Engine, engine::general_purpose::STANDARD};
+            req = req.header("authorization", format!("Basic {}", STANDARD.encode(a)));
+        }
+        let res = app
+            .oneshot(req.body(Body::from(serde_json::to_vec(&body).unwrap())).unwrap())
+            .await
+            .unwrap();
+        res.status()
+    }
+
+    fn writable_state(root: &std::path::Path) -> AppState {
+        AppState {
+            store: Arc::new(Store::new(root)),
+            push: PushConfig { user: "u".into(), token: "t".into(), create: false },
+            web_commit: WebCommitConfig::test(),
+        }
+    }
+
+    #[tokio::test]
+    async fn put_contents_requires_auth() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        seed_with_commit(tmp.path(), "alice", "beta");
+        let state = writable_state(tmp.path());
+        let uri = "/api/repos/alice/beta/contents/main/new.txt";
+        let body = serde_json::json!({ "message": "m", "content": "hi\n" });
+        assert_eq!(put_json(router(state.clone()), uri, None, body.clone()).await, StatusCode::UNAUTHORIZED);
+        assert_eq!(put_json(router(state.clone()), uri, Some("u:wrong"), body).await, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn put_contents_creates_and_updates() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        seed_with_commit(tmp.path(), "alice", "beta");
+        let state = writable_state(tmp.path());
+        let create = serde_json::json!({ "message": "add", "content": "hi\n" });
+        assert_eq!(
+            put_json(router(state.clone()), "/api/repos/alice/beta/contents/main/new.txt", Some("u:t"), create).await,
+            StatusCode::CREATED
+        );
+        // creating over an existing path conflicts
+        let dup = serde_json::json!({ "message": "again", "content": "x" });
+        assert_eq!(
+            put_json(router(state.clone()), "/api/repos/alice/beta/contents/main/new.txt", Some("u:t"), dup).await,
+            StatusCode::CONFLICT
+        );
+    }
+
+    #[tokio::test]
+    async fn put_contents_disabled_push_is_forbidden() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        seed_with_commit(tmp.path(), "alice", "beta");
+        let state = AppState {
+            store: Arc::new(Store::new(tmp.path())),
+            push: PushConfig::disabled(),
+            web_commit: WebCommitConfig::test(),
+        };
+        let body = serde_json::json!({ "message": "m", "content": "hi\n" });
+        assert_eq!(
+            put_json(router(state), "/api/repos/alice/beta/contents/main/x.txt", Some("git:"), body).await,
+            StatusCode::FORBIDDEN
+        );
     }
 }
