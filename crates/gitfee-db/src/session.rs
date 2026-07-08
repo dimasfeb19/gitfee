@@ -4,6 +4,7 @@ use async_trait::async_trait;
 use rand::RngCore;
 use sha2::{Digest, Sha256};
 use sqlx::AnyPool;
+use std::sync::Arc;
 
 /// A 256-bit random token as hex. The raw value is returned once (goes into
 /// a cookie); only its hash is stored.
@@ -90,6 +91,21 @@ impl SessionStore for SqlSessions {
             .execute(&self.pool)
             .await?;
         Ok(())
+    }
+}
+
+/// Picks the session backend from config. "redis" uses RedisSessions,
+/// anything else falls back to the SQL-backed store.
+pub async fn build_session_store(
+    backend: &str,
+    db: &Db,
+    redis_url: &str,
+) -> Result<Arc<dyn SessionStore>, DbError> {
+    if backend == "redis" {
+        let r = crate::redis_session::RedisSessions::connect(redis_url).await?;
+        Ok(Arc::new(r))
+    } else {
+        Ok(Arc::new(SqlSessions::new(db)))
     }
 }
 
