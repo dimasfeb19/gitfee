@@ -35,7 +35,7 @@ export default async function EditFilePage({ params }: { params: Params }) {
 
     if (blob.is_binary || blob.is_truncated) {
       return (
-        <div className="px-4 py-6 sm:px-6 lg:px-8">
+        <div className="py-6">
           <EmptyState
             title="This file can't be edited here."
             detail={blob.is_binary ? "Binary file." : "File is too large."}
@@ -45,7 +45,7 @@ export default async function EditFilePage({ params }: { params: Params }) {
     }
 
     return (
-      <div className="px-4 py-6 sm:px-6 lg:px-8">
+      <div className="py-6">
         <FileEditor
           mode="edit"
           owner={owner}

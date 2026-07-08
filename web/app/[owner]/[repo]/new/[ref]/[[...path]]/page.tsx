@@ -25,7 +25,7 @@ export default async function NewFilePage({ params }: { params: Params }) {
     throw e;
   }
   return (
-    <div className="px-4 py-6 sm:px-6 lg:px-8">
+    <div className="py-6">
       <FileEditor
         mode="new"
         owner={owner}
