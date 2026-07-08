@@ -11,6 +11,8 @@ export function EditorHeader({
   filename,
   onFilename,
   cancelHref,
+  onCommit,
+  commitDisabled,
 }: {
   owner: string;
   repo: string;
@@ -19,6 +21,8 @@ export function EditorHeader({
   filename: string;
   onFilename: (v: string) => void;
   cancelHref: string;
+  onCommit: () => void;
+  commitDisabled: boolean;
 }) {
   return (
     <div className="flex flex-wrap items-center gap-3 border-b border-border pb-3">
@@ -52,13 +56,14 @@ export function EditorHeader({
         >
           Cancel changes
         </Link>
-        <span
-          aria-disabled="true"
-          title="Committing is not implemented yet"
-          className="cursor-not-allowed rounded-md bg-accent px-3 py-1.5 text-sm font-semibold text-accent-foreground opacity-60"
+        <button
+          type="button"
+          onClick={onCommit}
+          disabled={commitDisabled}
+          className="rounded-md bg-accent px-3 py-1.5 text-sm font-semibold text-accent-foreground hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
         >
           Commit changes...
-        </span>
+        </button>
       </div>
     </div>
   );

@@ -7,6 +7,7 @@ import { TreeExplorer } from "@/components/repo/tree-explorer";
 import { EditorHeader } from "@/components/repo/editor-header";
 import { EditorToolbar, type EditorTab } from "@/components/repo/editor-toolbar";
 import { CodeEditorSurface } from "@/components/repo/code-editor-surface";
+import { CommitDialog } from "@/components/repo/commit-dialog";
 
 type FileEditorProps = {
   mode: "new" | "edit";
@@ -23,6 +24,7 @@ type FileEditorProps = {
   rootEntries?: TreeEntry[];
   currentPath?: string;
   initialCollapsed?: boolean;
+  initialSha?: string;
 };
 
 const joinPath = (...parts: string[]) =>
@@ -36,6 +38,7 @@ export function FileEditor(props: FileEditorProps) {
   const [filename, setFilename] = useState(props.initialFilename);
   const [content, setContent] = useState(props.initialContent);
   const [tab, setTab] = useState<EditorTab>("edit");
+  const [commitOpen, setCommitOpen] = useState(false);
 
   // The name input may itself carry directory segments (typing `src/foo`); split
   // them off so the title/breadcrumb reflect the effective location.
@@ -68,6 +71,8 @@ export function FileEditor(props: FileEditorProps) {
       filename={filename}
       onFilename={setFilename}
       cancelHref={cancelHref}
+      onCommit={() => setCommitOpen(true)}
+      commitDisabled={!filename.trim()}
     />
   );
   const toolbar = (
@@ -109,6 +114,18 @@ export function FileEditor(props: FileEditorProps) {
         >
           {editorPane}
         </TreeExplorer>
+        <CommitDialog
+          open={commitOpen}
+          onClose={() => setCommitOpen(false)}
+          owner={owner}
+          repo={repo}
+          refName={refName}
+          path={filePath}
+          content={content}
+          mode={mode}
+          baseSha={props.initialSha}
+          fromPath={joinPath(baseDir, props.initialFilename)}
+        />
       </div>
     );
   }
@@ -117,6 +134,18 @@ export function FileEditor(props: FileEditorProps) {
     <div className="flex flex-col gap-4">
       {header}
       {editorPane}
+      <CommitDialog
+        open={commitOpen}
+        onClose={() => setCommitOpen(false)}
+        owner={owner}
+        repo={repo}
+        refName={refName}
+        path={filePath}
+        content={content}
+        mode={mode}
+        baseSha={undefined}
+        fromPath={undefined}
+      />
     </div>
   );
 }

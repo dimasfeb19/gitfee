@@ -55,6 +55,7 @@ export default async function EditFilePage({ params }: { params: Params }) {
         baseDir={baseDir}
         initialFilename={filename}
         initialContent={blob.content}
+        initialSha={blob.sha}
         branches={summary.branches}
         tags={summary.tags}
         rootEntries={rootEntries}
