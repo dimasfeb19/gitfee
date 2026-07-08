@@ -6,6 +6,7 @@ pub enum GitError {
     RefNotFound,
     PathNotFound,
     InvalidName,
+    Conflict,
     Git(git2::Error),
 }
 
@@ -16,6 +17,7 @@ impl fmt::Display for GitError {
             GitError::RefNotFound => write!(f, "reference not found"),
             GitError::PathNotFound => write!(f, "path not found"),
             GitError::InvalidName => write!(f, "invalid name"),
+            GitError::Conflict => write!(f, "conflicting change"),
             GitError::Git(e) => write!(f, "git error: {e}"),
         }
     }

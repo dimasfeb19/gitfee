@@ -255,6 +255,97 @@ impl Repo {
             files,
         })
     }
+
+    /// Commit a single file (create, update, or rename) to `branch` and return
+    /// the new commit sha. `from_path`/`base_sha` are set for edits (verified
+    /// against the current blob); both None means create (rejected if the path
+    /// already exists). If the branch has no commits yet, this is the initial
+    /// commit.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_file(
+        &self,
+        branch: &str,
+        target_path: &str,
+        from_path: Option<&str>,
+        content: &[u8],
+        base_sha: Option<&str>,
+        message: &str,
+        author_name: &str,
+        author_email: &str,
+    ) -> Result<String, GitError> {
+        if !valid_path(target_path) {
+            return Err(GitError::InvalidName);
+        }
+        if let Some(fp) = from_path
+            && !valid_path(fp)
+        {
+            return Err(GitError::InvalidName);
+        }
+        let repo = &self.inner;
+        let ref_name = format!("refs/heads/{branch}");
+
+        let parent = match repo.find_reference(&ref_name) {
+            Ok(r) => Some(r.peel_to_commit()?),
+            Err(e) if e.code() == git2::ErrorCode::NotFound => None,
+            Err(e) => return Err(GitError::from(e)),
+        };
+        let base_tree = match &parent {
+            Some(c) => Some(c.tree()?),
+            None => None,
+        };
+
+        match (from_path, base_sha) {
+            (Some(fp), Some(expected)) => {
+                let tree = base_tree.as_ref().ok_or(GitError::PathNotFound)?;
+                let entry = tree
+                    .get_path(std::path::Path::new(fp))
+                    .map_err(|_| GitError::PathNotFound)?;
+                if entry.id().to_string() != expected {
+                    return Err(GitError::Conflict);
+                }
+            }
+            (None, None) => {
+                if let Some(tree) = base_tree.as_ref()
+                    && tree.get_path(std::path::Path::new(target_path)).is_ok()
+                {
+                    return Err(GitError::Conflict);
+                }
+            }
+            _ => return Err(GitError::InvalidName),
+        }
+
+        let mut index = repo.index()?;
+        index.clear()?;
+        if let Some(tree) = &base_tree {
+            index.read_tree(tree)?;
+        }
+        let entry = git2::IndexEntry {
+            ctime: git2::IndexTime::new(0, 0),
+            mtime: git2::IndexTime::new(0, 0),
+            dev: 0,
+            ino: 0,
+            mode: 0o100644,
+            uid: 0,
+            gid: 0,
+            file_size: content.len() as u32,
+            id: git2::Oid::zero(),
+            flags: 0,
+            flags_extended: 0,
+            path: target_path.as_bytes().to_vec(),
+        };
+        index.add_frombuffer(&entry, content)?;
+        if let Some(fp) = from_path
+            && fp != target_path
+        {
+            index.remove_path(std::path::Path::new(fp))?;
+        }
+        let tree = repo.find_tree(index.write_tree_to(repo)?)?;
+
+        let sig = git2::Signature::now(author_name, author_email)?;
+        let parents: Vec<&git2::Commit> = parent.iter().collect();
+        let oid = repo.commit(Some(&ref_name), &sig, &sig, message, &tree, &parents)?;
+        Ok(oid.to_string())
+    }
 }
 
 /// Format a git time (seconds since epoch + minutes offset) as an RFC 3339 string
@@ -289,8 +380,18 @@ fn rfc3339(time: git2::Time) -> String {
     )
 }
 
+/// A repo-relative file path is valid if it is non-empty, not absolute, and has
+/// no empty, `.`, or `..` segments.
+fn valid_path(p: &str) -> bool {
+    !p.is_empty()
+        && !p.starts_with('/')
+        && !p.contains('\0')
+        && p.split('/').all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+}
+
 #[cfg(test)]
 mod tests {
+    use crate::Repo;
     use crate::store::Store;
     use crate::testutil::FixtureRepo;
 
@@ -546,5 +647,87 @@ mod tests {
             repo.commit_detail("deadbeef"),
             Err(crate::GitError::RefNotFound)
         ));
+    }
+
+    fn head_tree_blob(repo: &Repo, path: &str) -> String {
+        repo.blob("main", path).unwrap().sha
+    }
+
+    #[test]
+    fn commit_file_updates_existing_file() {
+        let fx = FixtureRepo::simple("alice", "beta");
+        let repo = Store::new(fx.root()).open("alice", "beta").unwrap();
+        let base = head_tree_blob(&repo, "README.md");
+        let sha = repo
+            .commit_file("main", "README.md", Some("README.md"), b"# changed\n", Some(&base), "update readme", "T", "t@e")
+            .unwrap();
+        assert_eq!(git2::Oid::from_str(&sha).unwrap().to_string(), sha);
+        assert_eq!(repo.blob("main", "README.md").unwrap().content, "# changed\n");
+    }
+
+    #[test]
+    fn commit_file_creates_new_nested_file() {
+        let fx = FixtureRepo::simple("alice", "beta");
+        let repo = Store::new(fx.root()).open("alice", "beta").unwrap();
+        repo.commit_file("main", "docs/guide.md", None, b"hi\n", None, "add guide", "T", "t@e").unwrap();
+        assert_eq!(repo.blob("main", "docs/guide.md").unwrap().content, "hi\n");
+    }
+
+    #[test]
+    fn commit_file_new_over_existing_path_conflicts() {
+        let fx = FixtureRepo::simple("alice", "beta");
+        let repo = Store::new(fx.root()).open("alice", "beta").unwrap();
+        let r = repo.commit_file("main", "README.md", None, b"x", None, "m", "T", "t@e");
+        assert!(matches!(r, Err(crate::GitError::Conflict)));
+    }
+
+    #[test]
+    fn commit_file_edit_with_stale_sha_conflicts() {
+        let fx = FixtureRepo::simple("alice", "beta");
+        let repo = Store::new(fx.root()).open("alice", "beta").unwrap();
+        let r = repo.commit_file("main", "README.md", Some("README.md"), b"x", Some("0000000000000000000000000000000000000000"), "m", "T", "t@e");
+        assert!(matches!(r, Err(crate::GitError::Conflict)));
+    }
+
+    #[test]
+    fn commit_file_edit_missing_file_is_not_found() {
+        let fx = FixtureRepo::simple("alice", "beta");
+        let repo = Store::new(fx.root()).open("alice", "beta").unwrap();
+        let r = repo.commit_file("main", "nope.txt", Some("nope.txt"), b"x", Some("0000000000000000000000000000000000000000"), "m", "T", "t@e");
+        assert!(matches!(r, Err(crate::GitError::PathNotFound)));
+    }
+
+    #[test]
+    fn commit_file_renames_file() {
+        let fx = FixtureRepo::simple("alice", "beta");
+        let repo = Store::new(fx.root()).open("alice", "beta").unwrap();
+        let base = head_tree_blob(&repo, "src/main.rs");
+        repo.commit_file("main", "src/app.rs", Some("src/main.rs"), b"fn main() {}\n", Some(&base), "rename", "T", "t@e").unwrap();
+        assert!(repo.blob("main", "src/app.rs").is_ok());
+        assert!(matches!(repo.blob("main", "src/main.rs"), Err(crate::GitError::PathNotFound)));
+    }
+
+    #[test]
+    fn commit_file_initial_commit_on_empty_branch() {
+        // A bare repo with no commits at all: first file creates the initial commit.
+        let root = tempfile::TempDir::new().unwrap();
+        let rp = root.path().join("alice").join("empty.git");
+        std::fs::create_dir_all(&rp).unwrap();
+        git2::Repository::init_bare(&rp).unwrap();
+        let repo = Store::new(root.path()).open("alice", "empty").unwrap();
+        repo.commit_file("main", "first.txt", None, b"one\n", None, "first", "T", "t@e").unwrap();
+        assert_eq!(repo.blob("main", "first.txt").unwrap().content, "one\n");
+    }
+
+    #[test]
+    fn commit_file_rejects_bad_path() {
+        let fx = FixtureRepo::simple("alice", "beta");
+        let repo = Store::new(fx.root()).open("alice", "beta").unwrap();
+        for bad in ["", "/abs.txt", "../esc.txt", "a/../b.txt"] {
+            assert!(matches!(
+                repo.commit_file("main", bad, None, b"x", None, "m", "T", "t@e"),
+                Err(crate::GitError::InvalidName)
+            ));
+        }
     }
 }

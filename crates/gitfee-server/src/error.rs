@@ -19,6 +19,7 @@ impl IntoResponse for ApiError {
             GitError::RefNotFound => (StatusCode::NOT_FOUND, "ref_not_found"),
             GitError::PathNotFound => (StatusCode::NOT_FOUND, "path_not_found"),
             GitError::InvalidName => (StatusCode::NOT_FOUND, "invalid_name"),
+            GitError::Conflict => (StatusCode::CONFLICT, "conflict"),
             GitError::Git(_) => (StatusCode::INTERNAL_SERVER_ERROR, "internal"),
         };
         let body = Json(json!({ "error": slug, "message": self.0.to_string() }));
