@@ -1,0 +1,174 @@
+use crate::db::Db;
+use crate::error::DbError;
+use argon2::Argon2;
+use argon2::password_hash::{
+    PasswordHash, PasswordHasher, PasswordVerifier, SaltString, rand_core::OsRng,
+};
+
+#[derive(Debug, Clone)]
+pub struct User {
+    pub id: i64,
+    pub username: String,
+    pub email: String,
+}
+
+/// A username is a valid repo-owner segment: 1..=39 chars, ascii alphanumeric,
+/// `-` or `_`, not starting/ending with a separator.
+pub fn valid_username(s: &str) -> bool {
+    let ok_char = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+    !s.is_empty()
+        && s.len() <= 39
+        && s.chars().all(ok_char)
+        && !s.starts_with(['-', '_'])
+        && !s.ends_with(['-', '_'])
+}
+
+fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn hash_password(password: &str) -> Result<String, DbError> {
+    let salt = SaltString::generate(&mut OsRng);
+    Argon2::default()
+        .hash_password(password.as_bytes(), &salt)
+        .map(|h| h.to_string())
+        .map_err(|_| DbError::Hash)
+}
+
+fn verify_password(password: &str, hash: &str) -> bool {
+    match PasswordHash::new(hash) {
+        Ok(parsed) => Argon2::default()
+            .verify_password(password.as_bytes(), &parsed)
+            .is_ok(),
+        Err(_) => false,
+    }
+}
+
+impl Db {
+    pub async fn create_user(
+        &self,
+        username: &str,
+        email: &str,
+        password: &str,
+    ) -> Result<User, DbError> {
+        if !valid_username(username) {
+            return Err(DbError::InvalidName);
+        }
+        let hash = hash_password(password)?;
+        let res = sqlx::query(
+            "INSERT INTO users (username, email, password_hash, created_at) VALUES (?, ?, ?, ?)",
+        )
+        .bind(username)
+        .bind(email)
+        .bind(&hash)
+        .bind(now())
+        .execute(&self.pool)
+        .await;
+        if let Err(sqlx::Error::Database(e)) = &res
+            && e.is_unique_violation()
+        {
+            return Err(DbError::Conflict);
+        }
+        res?;
+        self.find_user_by_name(username)
+            .await?
+            .ok_or(DbError::Conflict)
+    }
+
+    pub async fn verify_login(&self, username: &str, password: &str) -> Result<User, DbError> {
+        let row = sqlx::query_as::<_, (i64, String, String, String)>(
+            "SELECT id, username, email, password_hash FROM users WHERE username = ?",
+        )
+        .bind(username)
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some((id, username, email, hash)) if verify_password(password, &hash) => Ok(User {
+                id,
+                username,
+                email,
+            }),
+            _ => Err(DbError::BadCredentials),
+        }
+    }
+
+    pub async fn find_user(&self, id: i64) -> Result<Option<User>, DbError> {
+        let row = sqlx::query_as::<_, (i64, String, String)>(
+            "SELECT id, username, email FROM users WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|(id, username, email)| User {
+            id,
+            username,
+            email,
+        }))
+    }
+
+    pub async fn find_user_by_name(&self, username: &str) -> Result<Option<User>, DbError> {
+        let row = sqlx::query_as::<_, (i64, String, String)>(
+            "SELECT id, username, email FROM users WHERE username = ?",
+        )
+        .bind(username)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|(id, username, email)| User {
+            id,
+            username,
+            email,
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::db::tests::mem_db;
+
+    #[tokio::test]
+    async fn create_then_verify_login() {
+        let db = mem_db().await;
+        let u = db.create_user("alice", "a@e.co", "s3cret").await.unwrap();
+        assert_eq!(u.username, "alice");
+        let back = db.verify_login("alice", "s3cret").await.unwrap();
+        assert_eq!(back.id, u.id);
+    }
+
+    #[tokio::test]
+    async fn wrong_password_is_rejected() {
+        let db = mem_db().await;
+        db.create_user("bob", "b@e.co", "right").await.unwrap();
+        assert!(matches!(
+            db.verify_login("bob", "wrong").await,
+            Err(crate::DbError::BadCredentials)
+        ));
+        assert!(matches!(
+            db.verify_login("nobody", "x").await,
+            Err(crate::DbError::BadCredentials)
+        ));
+    }
+
+    #[tokio::test]
+    async fn duplicate_username_conflicts() {
+        let db = mem_db().await;
+        db.create_user("carol", "c@e.co", "p").await.unwrap();
+        assert!(matches!(
+            db.create_user("carol", "c2@e.co", "p").await,
+            Err(crate::DbError::Conflict)
+        ));
+    }
+
+    #[tokio::test]
+    async fn rejects_bad_username() {
+        let db = mem_db().await;
+        for bad in ["", "a/b", "..", "has space", "x".repeat(64).as_str()] {
+            assert!(matches!(
+                db.create_user(bad, "e@e.co", "p").await,
+                Err(crate::DbError::InvalidName)
+            ));
+        }
+    }
+}
