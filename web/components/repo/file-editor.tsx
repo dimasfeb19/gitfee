@@ -77,16 +77,18 @@ export function FileEditor(props: FileEditorProps) {
     tab === "edit" ? (
       <CodeEditorSurface filename={filename || "file.txt"} content={content} onChange={setContent} />
     ) : (
-      <div className="rounded-md border border-border p-6 text-sm text-muted">
-        Preview is not available.
-      </div>
+      <div className="p-6 text-sm text-muted">Preview is not available.</div>
     );
-  const footer = (
-    <p className="border-t border-border pt-2 text-xs text-muted">
-      Use <Kbd>Control</Kbd> <Kbd>Shift</Kbd> <Kbd>m</Kbd> to toggle the{" "}
-      <Kbd>tab</Kbd> key moving focus. Alternatively, use <Kbd>esc</Kbd> then{" "}
-      <Kbd>tab</Kbd> to move to the next interactive element on the page.
-    </p>
+  const editorPane = (
+    <div className="flex flex-col overflow-hidden rounded-[var(--radius)] border border-border">
+      <div className="border-b border-border px-3 py-2">{toolbar}</div>
+      {body}
+      <p className="border-t border-border px-3 py-2 text-xs text-muted">
+        Use <Kbd>Control</Kbd> <Kbd>Shift</Kbd> <Kbd>m</Kbd> to toggle the{" "}
+        <Kbd>tab</Kbd> key moving focus. Alternatively, use <Kbd>esc</Kbd> then{" "}
+        <Kbd>tab</Kbd> to move to the next interactive element on the page.
+      </p>
+    </div>
   );
 
   if (mode === "edit") {
@@ -102,13 +104,10 @@ export function FileEditor(props: FileEditorProps) {
           rootEntries={props.rootEntries ?? []}
           currentPath={props.currentPath ?? ""}
           initialCollapsed={props.initialCollapsed ?? false}
-          breadcrumb={toolbar}
+          breadcrumb={null}
           actions={null}
         >
-          <div className="flex flex-col gap-3">
-            {body}
-            {footer}
-          </div>
+          {editorPane}
         </TreeExplorer>
       </div>
     );
@@ -117,9 +116,7 @@ export function FileEditor(props: FileEditorProps) {
   return (
     <div className="flex flex-col gap-4">
       {header}
-      {toolbar}
-      {body}
-      {footer}
+      {editorPane}
     </div>
   );
 }

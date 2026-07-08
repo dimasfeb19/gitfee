@@ -256,7 +256,7 @@ body {
   background: color-mix(in oklch, var(--accent) 30%, transparent);
 }
 .code-editor-gutter {
-  padding: var(--editor-pad-y) 0.75rem var(--editor-pad-y) 0;
+  padding: var(--editor-pad-y) 0.75rem var(--editor-pad-y) 1rem;
   text-align: right;
   color: var(--muted);
   font: inherit;
