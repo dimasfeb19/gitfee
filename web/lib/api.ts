@@ -14,6 +14,7 @@ export type BlobContent = {
   size: number;
   is_binary: boolean;
   is_truncated: boolean;
+  sha: string;
   content: string;
 };
 export type CommitInfo = {
@@ -35,6 +36,40 @@ async function apiGet<T>(path: string): Promise<T> {
 
 const enc = encodeURIComponent;
 const encPath = (p: string) => p.split("/").map(encodeURIComponent).join("/");
+
+export type CommitFileInput = {
+  owner: string;
+  repo: string;
+  ref: string;
+  path: string;
+  message: string;
+  content: string;
+  baseSha?: string;
+  fromPath?: string;
+};
+
+export type CommitFileResult =
+  | { ok: true; status: number; sha: string; path: string }
+  | { ok: false; status: number; error: string };
+
+export async function commitFile(input: CommitFileInput): Promise<CommitFileResult> {
+  const url = `${BASE}/api/repos/${enc(input.owner)}/${enc(input.repo)}/contents/${enc(input.ref)}/${encPath(input.path)}`;
+  const cred = `${process.env.GITFEE_PUSH_USER ?? ""}:${process.env.GITFEE_PUSH_TOKEN ?? ""}`;
+  const auth = Buffer.from(cred).toString("base64");
+  const res = await fetch(url, {
+    method: "PUT",
+    headers: { "content-type": "application/json", authorization: `Basic ${auth}` },
+    body: JSON.stringify({
+      message: input.message,
+      content: input.content,
+      base_sha: input.baseSha ?? null,
+      from_path: input.fromPath ?? null,
+    }),
+  });
+  const data = (await res.json().catch(() => ({}))) as { sha?: string; path?: string; error?: string };
+  if (res.ok) return { ok: true, status: res.status, sha: data.sha ?? "", path: data.path ?? input.path };
+  return { ok: false, status: res.status, error: data.error ?? "commit_failed" };
+}
 
 export const getRepos = () => apiGet<RepoRef[]>(`/api/repos`);
 
