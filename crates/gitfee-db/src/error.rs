@@ -1,0 +1,19 @@
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum DbError {
+    #[error("database error: {0}")]
+    Sqlx(#[from] sqlx::Error),
+    #[error("redis error: {0}")]
+    Redis(#[from] redis::RedisError),
+    #[error("password hashing failed")]
+    Hash,
+    #[error("invalid credentials")]
+    BadCredentials,
+    #[error("name already taken")]
+    Conflict,
+    #[error("invalid name")]
+    InvalidName,
+    #[error("unsupported database url")]
+    UnsupportedUrl,
+}
