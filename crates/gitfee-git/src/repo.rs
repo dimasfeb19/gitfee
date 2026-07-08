@@ -111,7 +111,7 @@ impl Repo {
             String::from_utf8_lossy(blob.content()).into_owned()
         };
 
-        Ok(BlobContent { size, is_binary, is_truncated, content })
+        Ok(BlobContent { size, is_binary, is_truncated, sha: blob.id().to_string(), content })
     }
 
     pub fn commits(
@@ -446,6 +446,16 @@ mod tests {
         assert!(blob.is_truncated);
         assert!(blob.content.is_empty());
         assert_eq!(blob.size, super::MAX_BLOB_BYTES + 1);
+    }
+
+    #[test]
+    fn blob_includes_its_object_sha() {
+        let fx = FixtureRepo::simple("alice", "beta");
+        let repo = Store::new(fx.root()).open("alice", "beta").unwrap();
+        let b = repo.blob("main", "README.md").unwrap();
+        // 40 hex chars for a sha-1 object id, and it round-trips as a real oid.
+        assert_eq!(b.sha.len(), 40);
+        assert!(git2::Oid::from_str(&b.sha).is_ok());
     }
 
     /// Build `<root>/<owner>/<name>.git` with two commits on main:

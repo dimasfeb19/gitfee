@@ -34,6 +34,7 @@ pub struct BlobContent {
     pub size: u64,
     pub is_binary: bool,
     pub is_truncated: bool,
+    pub sha: String,
     pub content: String,
 }
 
