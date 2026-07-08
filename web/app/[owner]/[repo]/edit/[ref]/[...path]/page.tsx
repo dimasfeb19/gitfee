@@ -1,7 +1,7 @@
 import type { Metadata } from "next";
 import { cookies } from "next/headers";
-import { notFound } from "next/navigation";
-import { ApiNotFound, getBlob, getRepoSummary, getTree } from "@/lib/api";
+import { getBlob, getRepoSummary, getTree } from "@/lib/api";
+import { orNotFound } from "@/lib/not-found";
 import { FILES_COLLAPSED_COOKIE } from "@/lib/utils";
 import { FileEditor } from "@/components/repo/file-editor";
 import { EmptyState } from "@/components/ui/empty-state";
@@ -26,44 +26,41 @@ export default async function EditFilePage({ params }: { params: Params }) {
   const initialCollapsed =
     (await cookies()).get(FILES_COLLAPSED_COOKIE)?.value === "1";
 
-  try {
-    const [summary, rootEntries, blob] = await Promise.all([
+  const [summary, rootEntries, blob] = await orNotFound(
+    Promise.all([
       getRepoSummary(owner, repo),
       getTree(owner, repo, ref, ""),
       getBlob(owner, repo, ref, filePath),
-    ]);
+    ]),
+  );
 
-    if (blob.is_binary || blob.is_truncated) {
-      return (
-        <div className="py-6">
-          <EmptyState
-            title="This file can't be edited here."
-            detail={blob.is_binary ? "Binary file." : "File is too large."}
-          />
-        </div>
-      );
-    }
-
+  if (blob.is_binary || blob.is_truncated) {
     return (
       <div className="py-6">
-        <FileEditor
-          mode="edit"
-          owner={owner}
-          repo={repo}
-          refName={ref}
-          baseDir={baseDir}
-          initialFilename={filename}
-          initialContent={blob.content}
-          branches={summary.branches}
-          tags={summary.tags}
-          rootEntries={rootEntries}
-          currentPath={filePath}
-          initialCollapsed={initialCollapsed}
+        <EmptyState
+          title="This file can't be edited here."
+          detail={blob.is_binary ? "Binary file." : "File is too large."}
         />
       </div>
     );
-  } catch (e) {
-    if (e instanceof ApiNotFound) notFound();
-    throw e;
   }
+
+  return (
+    <div className="py-6">
+      <FileEditor
+        mode="edit"
+        owner={owner}
+        repo={repo}
+        refName={ref}
+        baseDir={baseDir}
+        initialFilename={filename}
+        initialContent={blob.content}
+        branches={summary.branches}
+        tags={summary.tags}
+        rootEntries={rootEntries}
+        currentPath={filePath}
+        initialCollapsed={initialCollapsed}
+      />
+    </div>
+  );
 }

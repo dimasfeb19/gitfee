@@ -1,7 +1,7 @@
 import type { Metadata } from "next";
 import { cookies } from "next/headers";
-import { notFound } from "next/navigation";
-import { ApiNotFound, getBlob, getCommits, getRepoSummary, getTree } from "@/lib/api";
+import { getBlob, getCommits, getRepoSummary, getTree } from "@/lib/api";
+import { orNotFound } from "@/lib/not-found";
 import {
   FILES_COLLAPSED_COOKIE,
   SYMBOLS_COLLAPSED_COOKIE,
@@ -37,73 +37,70 @@ export default async function BlobPage({
   const initialCollapsed = cookieStore.get(FILES_COLLAPSED_COOKIE)?.value === "1";
   // Symbols panel is open unless a "1" (collapsed) cookie says otherwise.
   const initialSymbolsOpen = cookieStore.get(SYMBOLS_COLLAPSED_COOKIE)?.value !== "1";
-  try {
-    const [summary, rootEntries, blob, commits] = await Promise.all([
+  const [summary, rootEntries, blob, commits] = await orNotFound(
+    Promise.all([
       getRepoSummary(owner, repo),
       getTree(owner, repo, ref, ""),
       getBlob(owner, repo, ref, filePath),
       getCommits(owner, repo, ref, 1),
-    ]);
-    const latest = commits[0] ?? null;
+    ]),
+  );
+  const latest = commits[0] ?? null;
 
-    // Line/LOC counts from the file text (trailing newline doesn't add a line).
-    const rawLines = blob.content.split("\n");
-    const lines =
-      blob.content === "" ? 0 : blob.content.endsWith("\n") ? rawLines.length - 1 : rawLines.length;
-    const loc = rawLines.filter((l) => l.trim() !== "").length;
+  // Line/LOC counts from the file text (trailing newline doesn't add a line).
+  const rawLines = blob.content.split("\n");
+  const lines =
+    blob.content === "" ? 0 : blob.content.endsWith("\n") ? rawLines.length - 1 : rawLines.length;
+  const loc = rawLines.filter((l) => l.trim() !== "").length;
 
-    const shell = (children: React.ReactNode) => (
-      <TreeExplorer
-        owner={owner}
-        repo={repo}
-        refName={ref}
-        branches={summary.branches}
-        tags={summary.tags}
-        rootEntries={rootEntries}
-        currentPath={filePath}
-        breadcrumb={<PathBreadcrumbs owner={owner} repo={repo} refName={ref} path={filePath} />}
-        actions={null}
-        initialCollapsed={initialCollapsed}
-      >
-        {children}
-      </TreeExplorer>
-    );
+  const shell = (children: React.ReactNode) => (
+    <TreeExplorer
+      owner={owner}
+      repo={repo}
+      refName={ref}
+      branches={summary.branches}
+      tags={summary.tags}
+      rootEntries={rootEntries}
+      currentPath={filePath}
+      breadcrumb={<PathBreadcrumbs owner={owner} repo={repo} refName={ref} path={filePath} />}
+      actions={null}
+      initialCollapsed={initialCollapsed}
+    >
+      {children}
+    </TreeExplorer>
+  );
 
-    if (blob.is_binary) {
-      return shell(<EmptyState title="Binary file not shown." detail={`${blob.size} B`} />);
-    }
-    if (blob.is_truncated) {
-      return shell(<EmptyState title="File too large to display." detail={`${blob.size} B`} />);
-    }
-
-    return shell(
-      <FileView
-        commitBar={
-          <CommitBar
-            owner={owner}
-            repo={repo}
-            refName={ref}
-            latest={latest}
-            commitCount={commits.length}
-            historyPath={filePath}
-          />
-        }
-        code={<CodeView content={blob.content} filename={filename} />}
-        filename={filename}
-        lines={lines}
-        loc={loc}
-        sizeLabel={formatBytes(blob.size)}
-        rawHref={rawHref(owner, repo, ref, filePath)}
-        content={blob.content}
-        editHref={`/${owner}/${repo}/edit/${encodeURIComponent(ref)}/${filePath
-          .split("/")
-          .map(encodeURIComponent)
-          .join("/")}`}
-        initialSymbolsOpen={initialSymbolsOpen}
-      />,
-    );
-  } catch (e) {
-    if (e instanceof ApiNotFound) notFound();
-    throw e;
+  if (blob.is_binary) {
+    return shell(<EmptyState title="Binary file not shown." detail={`${blob.size} B`} />);
   }
+  if (blob.is_truncated) {
+    return shell(<EmptyState title="File too large to display." detail={`${blob.size} B`} />);
+  }
+
+  return shell(
+    <FileView
+      commitBar={
+        <CommitBar
+          owner={owner}
+          repo={repo}
+          refName={ref}
+          latest={latest}
+          commitCount={commits.length}
+          historyPath={filePath}
+        />
+      }
+      code={<CodeView content={blob.content} filename={filename} />}
+      filename={filename}
+      lines={lines}
+      loc={loc}
+      sizeLabel={formatBytes(blob.size)}
+      rawHref={rawHref(owner, repo, ref, filePath)}
+      content={blob.content}
+      editHref={`/${owner}/${repo}/edit/${encodeURIComponent(ref)}/${filePath
+        .split("/")
+        .map(encodeURIComponent)
+        .join("/")}`}
+      initialSymbolsOpen={initialSymbolsOpen}
+    />,
+  );
 }

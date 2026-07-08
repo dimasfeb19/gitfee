@@ -1,9 +1,9 @@
 import type { Metadata } from "next";
-import { notFound } from "next/navigation";
 import { cookies } from "next/headers";
 import { Avatar, Surface } from "@heroui/react";
 import { GitBranch } from "lucide-react";
-import { ApiNotFound, getCommitDetail, getRepoSummary } from "@/lib/api";
+import { getCommitDetail, getRepoSummary } from "@/lib/api";
+import { orNotFound } from "@/lib/not-found";
 import { COMMIT_SIDEBAR_COOKIE, DIFF_LAYOUT_COOKIE, initials, refHref } from "@/lib/utils";
 import { highlightDiffFile } from "@/lib/highlight-diff";
 import { RelativeTime } from "@/components/ui/relative-time";
@@ -44,20 +44,10 @@ export default async function CommitPage({
 }) {
   const { owner, repo, sha } = await params;
 
-  let detail;
-  let summary;
-  let files;
-
-  try {
-    [detail, summary] = await Promise.all([
-      getCommitDetail(owner, repo, sha),
-      getRepoSummary(owner, repo),
-    ]);
-    files = await Promise.all(detail.files.map(highlightDiffFile));
-  } catch (e) {
-    if (e instanceof ApiNotFound) notFound();
-    throw e;
-  }
+  const [detail, summary] = await orNotFound(
+    Promise.all([getCommitDetail(owner, repo, sha), getRepoSummary(owner, repo)]),
+  );
+  const files = await Promise.all(detail.files.map(highlightDiffFile));
 
   const cookieStore = await cookies();
   const initialLayout =

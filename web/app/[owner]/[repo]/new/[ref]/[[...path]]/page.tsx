@@ -1,6 +1,6 @@
 import type { Metadata } from "next";
-import { notFound } from "next/navigation";
-import { ApiNotFound, getRepoSummary } from "@/lib/api";
+import { getRepoSummary } from "@/lib/api";
+import { orNotFound } from "@/lib/not-found";
 import { FileEditor } from "@/components/repo/file-editor";
 
 type Params = Promise<{ owner: string; repo: string; ref: string; path?: string[] }>;
@@ -18,12 +18,7 @@ export async function generateMetadata({
 export default async function NewFilePage({ params }: { params: Params }) {
   const { owner, repo, ref, path } = await params;
   const baseDir = (path ?? []).join("/");
-  try {
-    await getRepoSummary(owner, repo);
-  } catch (e) {
-    if (e instanceof ApiNotFound) notFound();
-    throw e;
-  }
+  await orNotFound(getRepoSummary(owner, repo));
   return (
     <div className="py-6">
       <FileEditor

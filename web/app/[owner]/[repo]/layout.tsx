@@ -1,5 +1,5 @@
-import { notFound } from "next/navigation";
-import { ApiNotFound, getRepoSummary } from "@/lib/api";
+import { getRepoSummary } from "@/lib/api";
+import { orNotFound } from "@/lib/not-found";
 
 export default async function RepoLayout({
   children,
@@ -9,11 +9,6 @@ export default async function RepoLayout({
   params: Promise<{ owner: string; repo: string }>;
 }) {
   const { owner, repo } = await params;
-  try {
-    await getRepoSummary(owner, repo); // validate existence (deduped with page fetch)
-  } catch (e) {
-    if (e instanceof ApiNotFound) notFound();
-    throw e;
-  }
+  await orNotFound(getRepoSummary(owner, repo)); // validate existence (deduped with page fetch)
   return children;
 }

@@ -1,5 +1,4 @@
 import type { Metadata } from "next";
-import { notFound } from "next/navigation";
 import { Calendar, ChevronDown, Users } from "lucide-react";
 
 export async function generateMetadata({
@@ -18,7 +17,8 @@ export async function generateMetadata({
   return { title };
 }
 import { Chip, Link } from "@heroui/react";
-import { ApiNotFound, getCommits, getRepoSummary } from "@/lib/api";
+import { getCommits, getRepoSummary } from "@/lib/api";
+import { orNotFound } from "@/lib/not-found";
 import { refHref, repoHref } from "@/lib/utils";
 import { BranchSelect } from "@/components/repo/branch-select";
 import { CommitTimeline } from "@/components/repo/commit-timeline";
@@ -34,16 +34,9 @@ export default async function CommitsPage({
   const { path } = await searchParams;
   const isHistory = path !== undefined;
 
-  let summary, commits;
-  try {
-    [summary, commits] = await Promise.all([
-      getRepoSummary(owner, repo),
-      getCommits(owner, repo, ref, 1),
-    ]);
-  } catch (e) {
-    if (e instanceof ApiNotFound) notFound();
-    throw e;
-  }
+  const [summary, commits] = await orNotFound(
+    Promise.all([getRepoSummary(owner, repo), getCommits(owner, repo, ref, 1)]),
+  );
 
   return (
     <div className="flex flex-col gap-5">
