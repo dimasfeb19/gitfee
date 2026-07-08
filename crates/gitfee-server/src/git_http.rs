@@ -1,0 +1,811 @@
+use crate::handlers::AppState;
+use axum::Router;
+use axum::body::Body;
+use axum::body::Bytes;
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use gitfee_git::GitError;
+use serde::Deserialize;
+use std::process::Stdio;
+use tokio::io::AsyncWriteExt;
+use tokio::process::Command;
+use tokio_util::io::ReaderStream;
+
+/// Push authentication/config, read once at startup. An empty `token` means
+/// push is disabled entirely.
+#[derive(Clone)]
+pub struct PushConfig {
+    pub user: String,
+    pub token: String,
+    pub create: bool,
+}
+
+impl PushConfig {
+    /// Config with push turned off, used by tests that only exercise reads.
+    #[cfg(test)]
+    pub fn disabled() -> Self {
+        PushConfig { user: "git".into(), token: String::new(), create: false }
+    }
+}
+
+/// Parse a truthy env value: `1/true/yes/on` (case-insensitive) count as true, else false.
+pub fn parse_bool(s: &str) -> bool {
+    matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
+}
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/{owner}/{repo}/info/refs", get(get_info_refs))
+        .route("/{owner}/{repo}/git-upload-pack", post(post_upload_pack))
+        .route("/{owner}/{repo}/git-receive-pack", post(post_receive_pack))
+}
+
+fn pkt_line(payload: &str) -> String {
+    format!("{:04x}{}", payload.len() + 4, payload)
+}
+
+fn strip_git_suffix(repo: &str) -> &str {
+    repo.strip_suffix(".git").unwrap_or(repo)
+}
+
+/// Max size of a decompressed upload-pack request body. Generous for real
+/// negotiation while bounding gzip-bomb expansion.
+const MAX_DECOMPRESSED: u64 = 50 * 1024 * 1024;
+
+#[derive(Deserialize)]
+pub struct InfoRefsQuery {
+    service: Option<String>,
+}
+
+fn git_protocol_env(cmd: &mut Command, headers: &HeaderMap) {
+    if let Some(proto) = headers.get("git-protocol").and_then(|v| v.to_str().ok()) {
+        cmd.env("GIT_PROTOCOL", proto);
+    }
+}
+
+fn parse_basic(headers: &HeaderMap) -> Option<(String, String)> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let raw = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    let b64 = raw.strip_prefix("Basic ").or_else(|| raw.strip_prefix("basic "))?;
+    let decoded = STANDARD.decode(b64.trim()).ok()?;
+    let text = String::from_utf8(decoded).ok()?;
+    let (user, pass) = text.split_once(':')?;
+    Some((user.to_string(), pass.to_string()))
+}
+
+fn creds_match(cfg: &PushConfig, user: &str, pass: &str) -> bool {
+    use subtle::ConstantTimeEq;
+    let u = user.as_bytes().ct_eq(cfg.user.as_bytes());
+    let p = pass.as_bytes().ct_eq(cfg.token.as_bytes());
+    (u & p).into()
+}
+
+fn unauthorized() -> Response {
+    Response::builder()
+        .status(StatusCode::UNAUTHORIZED)
+        .header(header::WWW_AUTHENTICATE, "Basic realm=\"gitfee\"")
+        .body(Body::empty())
+        .unwrap()
+}
+
+/// Enforce push auth. `Ok(())` to proceed, or an error `Response` (403/401).
+// `Response` in the `Err` variant is required by the interface contract (used
+// with `?`/`if let Err` composition in `get_info_refs`); boxing it would just
+// move the allocation, not remove it, so the size lint is suppressed here.
+#[allow(clippy::result_large_err)]
+fn check_push_auth(cfg: &PushConfig, headers: &HeaderMap) -> Result<(), Response> {
+    if cfg.token.is_empty() {
+        return Err((StatusCode::FORBIDDEN, "push is not enabled").into_response());
+    }
+    match parse_basic(headers) {
+        Some((user, pass)) if creds_match(cfg, &user, &pass) => Ok(()),
+        _ => Err(unauthorized()),
+    }
+}
+
+/// Resolve (and, if push-create is on, create) the repo path for a push,
+/// mapping errors to a 404/500 `Response`.
+// See `check_push_auth` above for why `result_large_err` is suppressed.
+#[allow(clippy::result_large_err)]
+fn resolve_for_push(state: &AppState, owner: &str, name: &str) -> Result<std::path::PathBuf, Response> {
+    let result = if state.push.create {
+        state.store.ensure_repo_path(owner, name)
+    } else {
+        state.store.repo_path(owner, name)
+    };
+    result.map_err(|e| match e {
+        GitError::RepoNotFound | GitError::InvalidName => StatusCode::NOT_FOUND.into_response(),
+        _ => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    })
+}
+
+/// Run `git <service-without-git-> --stateless-rpc --advertise-refs <path>` and
+/// wrap it in the smart-HTTP advertisement preamble. Shared by upload/receive-pack.
+async fn advertise(path: &std::path::Path, service: &str, headers: &HeaderMap) -> Response {
+    let sub = service.strip_prefix("git-").unwrap_or(service);
+    let mut cmd = Command::new("git");
+    cmd.arg(sub).arg("--stateless-rpc").arg("--advertise-refs").arg(path);
+    git_protocol_env(&mut cmd, headers);
+
+    let output = match cmd.output().await {
+        Ok(o) if o.status.success() => o,
+        Ok(o) => {
+            eprintln!(
+                "gitfee: info/refs {sub} failed ({}): {}",
+                o.status,
+                String::from_utf8_lossy(&o.stderr)
+            );
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+        Err(e) => {
+            eprintln!("gitfee: failed to spawn git {sub}: {e}");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+
+    let mut body = Vec::new();
+    body.extend_from_slice(pkt_line(&format!("# service={service}\n")).as_bytes());
+    body.extend_from_slice(b"0000");
+    body.extend_from_slice(&output.stdout);
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, format!("application/x-{service}-advertisement"))
+        .header(header::CACHE_CONTROL, "no-cache")
+        .body(Body::from(body))
+        .unwrap()
+}
+
+/// Decode the request body, gunzipping if `Content-Encoding: gzip`, bounded by
+/// `MAX_DECOMPRESSED`. Returns the status to reply with on failure.
+fn decode_body(headers: &HeaderMap, body: &[u8]) -> Result<Vec<u8>, StatusCode> {
+    let is_gzip = headers
+        .get(header::CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        == Some("gzip");
+    if !is_gzip {
+        return Ok(body.to_vec());
+    }
+    use std::io::Read;
+    let mut decoder = flate2::read::GzDecoder::new(body).take(MAX_DECOMPRESSED + 1);
+    let mut buf = Vec::new();
+    if decoder.read_to_end(&mut buf).is_err() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    if buf.len() as u64 > MAX_DECOMPRESSED {
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    Ok(buf)
+}
+
+/// Run `git <service-without-git-> --stateless-rpc <path>`: feed `input` to
+/// stdin, stream stdout as the response body. Shared by upload/receive-pack.
+fn stream_git_rpc(
+    path: &std::path::Path,
+    service: &str,
+    input: Vec<u8>,
+    headers: &HeaderMap,
+) -> Response {
+    let sub = service.strip_prefix("git-").unwrap_or(service);
+    let mut cmd = Command::new("git");
+    cmd.arg(sub)
+        .arg("--stateless-rpc")
+        .arg(path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    git_protocol_env(&mut cmd, headers);
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("gitfee: failed to spawn git {sub}: {e}");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+
+    let stdout = child.stdout.take().expect("stdout piped");
+    // Own the child in a task: feed stdin, close it, then reap the process.
+    tokio::spawn(async move {
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(&input).await;
+            let _ = stdin.shutdown().await;
+        }
+        let _ = child.wait().await;
+    });
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, format!("application/x-{service}-result"))
+        .body(Body::from_stream(ReaderStream::new(stdout)))
+        .unwrap()
+}
+
+async fn get_info_refs(
+    State(state): State<AppState>,
+    Path((owner, repo)): Path<(String, String)>,
+    Query(q): Query<InfoRefsQuery>,
+    headers: HeaderMap,
+) -> Response {
+    let name = strip_git_suffix(&repo);
+    match q.service.as_deref() {
+        Some("git-upload-pack") => {
+            let path = match state.store.repo_path(&owner, name) {
+                Ok(p) => p,
+                Err(GitError::RepoNotFound) | Err(GitError::InvalidName) => {
+                    return StatusCode::NOT_FOUND.into_response();
+                }
+                Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+            };
+            advertise(&path, "git-upload-pack", &headers).await
+        }
+        Some("git-receive-pack") => {
+            if let Err(resp) = check_push_auth(&state.push, &headers) {
+                return resp;
+            }
+            let path = match resolve_for_push(&state, &owner, name) {
+                Ok(p) => p,
+                Err(resp) => return resp,
+            };
+            advertise(&path, "git-receive-pack", &headers).await
+        }
+        _ => (StatusCode::FORBIDDEN, "unsupported service").into_response(),
+    }
+}
+
+async fn post_upload_pack(
+    State(state): State<AppState>,
+    Path((owner, repo)): Path<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if content_type != "application/x-git-upload-pack-request" {
+        return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
+    }
+
+    let name = strip_git_suffix(&repo);
+    let path = match state.store.repo_path(&owner, name) {
+        Ok(p) => p,
+        Err(GitError::RepoNotFound) | Err(GitError::InvalidName) => {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    };
+
+    let input = match decode_body(&headers, &body) {
+        Ok(i) => i,
+        Err(status) => return status.into_response(),
+    };
+    stream_git_rpc(&path, "git-upload-pack", input, &headers)
+}
+
+async fn post_receive_pack(
+    State(state): State<AppState>,
+    Path((owner, repo)): Path<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(resp) = check_push_auth(&state.push, &headers) {
+        return resp;
+    }
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if content_type != "application/x-git-receive-pack-request" {
+        return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
+    }
+
+    let name = strip_git_suffix(&repo);
+    let path = match resolve_for_push(&state, &owner, name) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+
+    let input = match decode_body(&headers, &body) {
+        Ok(i) => i,
+        Err(status) => return status.into_response(),
+    };
+    stream_git_rpc(&path, "git-receive-pack", input, &headers)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PushConfig;
+    use crate::handlers::AppState;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use gitfee_git::Store;
+    use http_body_util::BodyExt;
+    use std::sync::Arc;
+    use tower::ServiceExt;
+
+    #[test]
+    fn parse_bool_truthy_and_falsey() {
+        for t in ["1", "true", "TRUE", "yes", "on", " true "] {
+            assert!(super::parse_bool(t), "{t:?} should be true");
+        }
+        for f in ["0", "false", "no", "off", "", "maybe"] {
+            assert!(!super::parse_bool(f), "{f:?} should be false");
+        }
+    }
+
+    /// Seed a bare repo with one commit on `main` containing README.md ("# hi\n").
+    fn seed(root: &std::path::Path, owner: &str, name: &str) {
+        let path = root.join(owner).join(format!("{name}.git"));
+        std::fs::create_dir_all(&path).unwrap();
+        let repo = git2::Repository::init_bare(&path).unwrap();
+        repo.set_head("refs/heads/main").unwrap();
+        let sig = git2::Signature::new("T", "t@e.com", &git2::Time::new(1_700_000_000, 0)).unwrap();
+        let readme = repo.blob(b"# hi\n").unwrap();
+        let mut tb = repo.treebuilder(None).unwrap();
+        tb.insert("README.md", readme, git2::FileMode::Blob.into()).unwrap();
+        let tree = repo.find_tree(tb.write().unwrap()).unwrap();
+        repo.commit(Some("refs/heads/main"), &sig, &sig, "init", &tree, &[]).unwrap();
+    }
+
+    fn app_with_seed(tmp: &tempfile::TempDir) -> axum::Router {
+        seed(tmp.path(), "demo", "hello");
+        let state = AppState { store: Arc::new(Store::new(tmp.path())), push: PushConfig::disabled() };
+        crate::handlers::router(state)
+    }
+
+    fn app_push_enabled(tmp: &tempfile::TempDir, create: bool) -> axum::Router {
+        seed(tmp.path(), "demo", "hello");
+        let push = crate::git_http::PushConfig { user: "alice".into(), token: "s3cret".into(), create };
+        let state = AppState { store: std::sync::Arc::new(Store::new(tmp.path())), push };
+        crate::handlers::router(state)
+    }
+
+    fn basic_header(user: &str, pass: &str) -> String {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        format!("Basic {}", STANDARD.encode(format!("{user}:{pass}")))
+    }
+
+    fn gzip(data: &[u8]) -> Vec<u8> {
+        use std::io::Write;
+        let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        e.write_all(data).unwrap();
+        e.finish().unwrap()
+    }
+
+    #[tokio::test]
+    async fn info_refs_advertises_upload_pack() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let app = app_with_seed(&tmp);
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/demo/hello/info/refs?service=git-upload-pack")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(
+            res.headers().get("content-type").unwrap(),
+            "application/x-git-upload-pack-advertisement"
+        );
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.starts_with("001e# service=git-upload-pack\n0000"), "got: {text:?}");
+    }
+
+    #[tokio::test]
+    async fn info_refs_rejects_receive_pack() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let app = app_with_seed(&tmp);
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/demo/hello/info/refs?service=git-receive-pack")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn receive_pack_info_refs_requires_auth() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let app = app_push_enabled(&tmp, true);
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/demo/hello/info/refs?service=git-receive-pack")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            res.headers().get("www-authenticate").unwrap(),
+            "Basic realm=\"gitfee\""
+        );
+    }
+
+    #[tokio::test]
+    async fn receive_pack_info_refs_wrong_creds_is_401() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let app = app_push_enabled(&tmp, true);
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/demo/hello/info/refs?service=git-receive-pack")
+                    .header("authorization", basic_header("alice", "wrong"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn receive_pack_info_refs_disabled_is_403() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let app = app_with_seed(&tmp); // push disabled
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/demo/hello/info/refs?service=git-receive-pack")
+                    .header("authorization", basic_header("alice", "s3cret"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn receive_pack_info_refs_good_creds_advertises() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let app = app_push_enabled(&tmp, true);
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/demo/hello/info/refs?service=git-receive-pack")
+                    .header("authorization", basic_header("alice", "s3cret"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(
+            res.headers().get("content-type").unwrap(),
+            "application/x-git-receive-pack-advertisement"
+        );
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.starts_with("001f# service=git-receive-pack\n0000"), "got: {text:?}");
+    }
+
+    #[tokio::test]
+    async fn info_refs_missing_repo_is_404() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let app = app_with_seed(&tmp);
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/demo/ghost/info/refs?service=git-upload-pack")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn upload_pack_wrong_content_type_is_415() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let app = app_with_seed(&tmp);
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/demo/hello/git-upload-pack")
+                    .header("content-type", "text/plain")
+                    .body(Body::from("0000"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    }
+
+    #[tokio::test]
+    async fn upload_pack_missing_repo_is_404() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let app = app_with_seed(&tmp);
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/demo/ghost/git-upload-pack")
+                    .header("content-type", "application/x-git-upload-pack-request")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn upload_pack_accepts_gzip_body() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let app = app_with_seed(&tmp);
+        let gz = gzip(b"0000");
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/demo/hello/git-upload-pack")
+                    .header("content-type", "application/x-git-upload-pack-request")
+                    .header("content-encoding", "gzip")
+                    .body(Body::from(gz))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        // Decoded and forwarded to git => streamed 200 (not 400/415/413).
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn upload_pack_corrupt_gzip_is_400() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let app = app_with_seed(&tmp);
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/demo/hello/git-upload-pack")
+                    .header("content-type", "application/x-git-upload-pack-request")
+                    .header("content-encoding", "gzip")
+                    .body(Body::from(vec![0x1f, 0x8b, 0x08, 0x00, 0xde, 0xad])) // truncated gzip
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn upload_pack_oversized_gzip_is_413() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let app = app_with_seed(&tmp);
+        // Decompresses to just over MAX_DECOMPRESSED (50 MiB) of zeros.
+        let big = vec![0u8; (50 * 1024 * 1024) + 1];
+        let gz = gzip(&big);
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/demo/hello/git-upload-pack")
+                    .header("content-type", "application/x-git-upload-pack-request")
+                    .header("content-encoding", "gzip")
+                    .body(Body::from(gz))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    async fn serve_seeded() -> (std::net::SocketAddr, tempfile::TempDir) {
+        let tmp = tempfile::TempDir::new().unwrap();
+        seed(tmp.path(), "demo", "hello");
+        let state = AppState { store: Arc::new(Store::new(tmp.path())), push: PushConfig::disabled() };
+        let app = crate::handlers::router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (addr, tmp)
+    }
+
+    async fn clone_from(addr: std::net::SocketAddr, url_path: &str, dest: &std::path::Path) -> std::process::Output {
+        tokio::process::Command::new("git")
+            .arg("-c")
+            .arg("http.sslVerify=false")
+            .arg("clone")
+            .arg(format!("http://{addr}{url_path}"))
+            .arg(dest)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output()
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn real_git_clone_succeeds() {
+        let (addr, tmp) = serve_seeded().await;
+        let dest = tmp.path().join("clone-plain");
+        let out = clone_from(addr, "/demo/hello", &dest).await;
+        assert!(out.status.success(), "clone failed: {}", String::from_utf8_lossy(&out.stderr));
+        let readme = std::fs::read_to_string(dest.join("README.md")).unwrap();
+        assert_eq!(readme, "# hi\n");
+    }
+
+    #[tokio::test]
+    async fn real_git_clone_with_git_suffix_succeeds() {
+        let (addr, tmp) = serve_seeded().await;
+        let dest = tmp.path().join("clone-suffix");
+        let out = clone_from(addr, "/demo/hello.git", &dest).await;
+        assert!(out.status.success(), "clone failed: {}", String::from_utf8_lossy(&out.stderr));
+        let readme = std::fs::read_to_string(dest.join("README.md")).unwrap();
+        assert_eq!(readme, "# hi\n");
+    }
+
+    #[tokio::test]
+    async fn receive_pack_post_requires_auth() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let app = app_push_enabled(&tmp, true);
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/demo/hello/git-receive-pack")
+                    .header("content-type", "application/x-git-receive-pack-request")
+                    .body(Body::from("0000"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn receive_pack_post_wrong_content_type_is_415() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let app = app_push_enabled(&tmp, true);
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/demo/hello/git-receive-pack")
+                    .header("authorization", basic_header("alice", "s3cret"))
+                    .header("content-type", "text/plain")
+                    .body(Body::from("0000"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    }
+
+    #[tokio::test]
+    async fn receive_pack_post_missing_repo_create_off_is_404() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let app = app_push_enabled(&tmp, false); // create disabled
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/demo/ghost/git-receive-pack")
+                    .header("authorization", basic_header("alice", "s3cret"))
+                    .header("content-type", "application/x-git-receive-pack-request")
+                    .body(Body::from("0000"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    }
+
+    async fn serve_with_push(
+        user: &str,
+        token: &str,
+        create: bool,
+    ) -> (std::net::SocketAddr, tempfile::TempDir) {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let push = crate::git_http::PushConfig {
+            user: user.into(),
+            token: token.into(),
+            create,
+        };
+        let state = AppState { store: std::sync::Arc::new(Store::new(tmp.path())), push };
+        let app = crate::handlers::router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (addr, tmp)
+    }
+
+    /// Build a local non-bare repo with one commit on `main` at `dir`.
+    async fn local_repo_with_commit(dir: &std::path::Path) {
+        let git = |args: &[&str]| {
+            let mut c = std::process::Command::new("git");
+            c.arg("-C").arg(dir).args(args);
+            c
+        };
+        std::fs::create_dir_all(dir).unwrap();
+        assert!(std::process::Command::new("git").arg("init").arg("-b").arg("main").arg(dir).status().unwrap().success());
+        std::fs::write(dir.join("hello.txt"), b"hi from push\n").unwrap();
+        assert!(git(&["add", "."]).status().unwrap().success());
+        assert!(git(&["-c", "user.name=T", "-c", "user.email=t@e.com", "commit", "-m", "pushed"]).status().unwrap().success());
+    }
+
+    async fn push_to(
+        addr: std::net::SocketAddr,
+        dir: &std::path::Path,
+        userinfo: &str,
+        url_path: &str,
+    ) -> std::process::Output {
+        tokio::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .arg("push")
+            .arg(format!("http://{userinfo}@{addr}{url_path}"))
+            .arg("main")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output()
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn real_git_push_creates_repo_and_lands_ref() {
+        let (addr, tmp) = serve_with_push("alice", "s3cret", true).await;
+        let work = tmp.path().join("work");
+        local_repo_with_commit(&work).await;
+
+        let out = push_to(addr, &work, "alice:s3cret", "/demo/new.git").await;
+        assert!(out.status.success(), "push failed: {}", String::from_utf8_lossy(&out.stderr));
+
+        // Ref landed in the auto-created bare repo.
+        let bare = tmp.path().join("demo").join("new.git");
+        let repo = git2::Repository::open_bare(&bare).unwrap();
+        let commit = repo
+            .find_reference("refs/heads/main")
+            .unwrap()
+            .peel_to_commit()
+            .unwrap();
+        assert_eq!(commit.summary().unwrap(), "pushed");
+    }
+
+    #[tokio::test]
+    async fn real_git_push_bad_credentials_is_rejected() {
+        let (addr, tmp) = serve_with_push("alice", "s3cret", true).await;
+        let work = tmp.path().join("work");
+        local_repo_with_commit(&work).await;
+
+        let out = push_to(addr, &work, "alice:wrong", "/demo/new.git").await;
+        assert!(!out.status.success(), "push should have failed on bad creds");
+        // Auth is checked before create, so no repo was made.
+        assert!(!tmp.path().join("demo").join("new.git").exists());
+    }
+
+    #[tokio::test]
+    async fn real_git_push_then_clone_roundtrip() {
+        let (addr, tmp) = serve_with_push("alice", "s3cret", true).await;
+        let work = tmp.path().join("work");
+        local_repo_with_commit(&work).await;
+        let out = push_to(addr, &work, "alice:s3cret", "/demo/round.git").await;
+        assert!(out.status.success(), "push failed: {}", String::from_utf8_lossy(&out.stderr));
+
+        // Clone it back (anonymous read) and check the pushed file.
+        let dest = tmp.path().join("clone-back");
+        let out = clone_from(addr, "/demo/round", &dest).await;
+        assert!(out.status.success(), "clone failed: {}", String::from_utf8_lossy(&out.stderr));
+        let content = std::fs::read_to_string(dest.join("hello.txt")).unwrap();
+        assert_eq!(content, "hi from push\n");
+    }
+}

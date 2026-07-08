@@ -1,0 +1,189 @@
+/* Tailwind CSS v4: must be imported first */
+@import "tailwindcss";
+/* HeroUI v3 core styles: must come after Tailwind */
+@import "@heroui/styles";
+
+/*
+ * HeroUI Theme Customization
+ * Added after importing @heroui/styles. Unlayered, so these override
+ * HeroUI's layered default theme.
+ * @see https://heroui.com/docs/react/getting-started/theming
+ */
+
+:root,
+.light,
+.default,
+[data-theme="light"],
+[data-theme="default"] {
+  /* Theme Colors (Light Mode) */
+  --accent: oklch(80.00% 0.1100 46.00);
+  --accent-foreground: oklch(15% 0.0220 46.00);
+  --background: oklch(97.02% 0.0119 46.00);
+  --border: oklch(90.00% 0.0119 46.00);
+  --danger: oklch(65.32% 0.2384 0.80);
+  --danger-foreground: oklch(99.11% 0 0);
+  --default: oklch(94.00% 0.0119 46.00);
+  --default-foreground: oklch(21.03% 0.0059 46.00);
+  --field-background: oklch(100.00% 0.0060 46.00);
+  --field-border: transparent;
+  --field-foreground: oklch(21.03% 0.0119 46.00);
+  --field-placeholder: oklch(55.17% 0.0239 46.00);
+  --focus: oklch(80.00% 0.1100 46.00);
+  --foreground: oklch(21.03% 0.0119 46.00);
+  --muted: oklch(55.17% 0.0239 46.00);
+  --overlay: oklch(100.00% 0.0036 46.00);
+  --overlay-foreground: oklch(21.03% 0.0119 46.00);
+  --scrollbar: oklch(87.10% 0.0119 46.00);
+  --segment: oklch(100.00% 0.0119 46.00);
+  --segment-foreground: oklch(21.03% 0.0119 46.00);
+  --separator: oklch(92.00% 0.0119 46.00);
+  --success: oklch(73.29% 0.1981 125.87);
+  --success-foreground: oklch(21.03% 0.0059 125.87);
+  --surface: oklch(100.00% 0.0060 46.00);
+  --surface-foreground: oklch(21.03% 0.0119 46.00);
+  --surface-secondary: oklch(95.24% 0.0096 46.00);
+  --surface-secondary-foreground: oklch(21.03% 0.0119 46.00);
+  --surface-tertiary: oklch(93.73% 0.0096 46.00);
+  --surface-tertiary-foreground: oklch(21.03% 0.0119 46.00);
+  --warning: oklch(78.19% 0.1623 47.39);
+  --warning-foreground: oklch(21.03% 0.0059 47.39);
+
+  /* Border Radius. HeroUI derives --radius-sm/md/lg/xl from this one value, so
+     lowering it tightens most components. But overlays (Popover/Dropdown/Modal)
+     use `min(32px, var(--radius-3xl))`, and HeroUI's scale stops at xl; without
+     these, --radius-2xl/3xl fall back to Tailwind's defaults (16/24px) and stay
+     round. Define them from --radius so overlays follow too. */
+  --radius: 0.5rem;
+  --field-radius: 0.5rem;
+  --radius-2xl: calc(var(--radius) * 1.5);
+  --radius-3xl: calc(var(--radius) * 1.5);
+
+  /* Font Family */
+  /* Public Sans is loaded via next/font in app/layout.tsx */
+  --font-sans: var(--font-public-sans);
+  /* Monospace for code (Shiki file views, clone URL): Geist Mono via next/font */
+  --font-mono: var(--font-geist-mono), ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.dark,
+[data-theme="dark"] {
+  color-scheme: dark;
+  /* Theme Colors (Dark Mode) */
+  --accent: oklch(80.00% 0.1100 46.00);
+  --accent-foreground: oklch(15% 0.0220 46.00);
+  --background: oklch(12.00% 0.0119 46.00);
+  --border: oklch(28.00% 0.0119 46.00);
+  --danger: oklch(59.40% 0.2014 359.69);
+  --danger-foreground: oklch(99.11% 0 0);
+  --default: oklch(27.40% 0.0119 46.00);
+  --default-foreground: oklch(99.11% 0 0);
+  --field-background: oklch(21.03% 0.0239 46.00);
+  --field-border: transparent;
+  --field-foreground: oklch(99.11% 0.0119 46.00);
+  --field-placeholder: oklch(70.50% 0.0239 46.00);
+  --focus: oklch(80.00% 0.1100 46.00);
+  --foreground: oklch(99.11% 0.0119 46.00);
+  --muted: oklch(70.50% 0.0239 46.00);
+  --overlay: oklch(21.03% 0.0239 46.00);
+  --overlay-foreground: oklch(99.11% 0.0119 46.00);
+  --scrollbar: oklch(70.50% 0.0119 46.00);
+  --segment: oklch(39.64% 0.0119 46.00);
+  --segment-foreground: oklch(99.11% 0.0119 46.00);
+  --separator: oklch(25.00% 0.0119 46.00);
+  --success: oklch(73.29% 0.1981 125.87);
+  --success-foreground: oklch(21.03% 0.0059 125.87);
+  --surface: oklch(21.03% 0.0239 46.00);
+  --surface-foreground: oklch(99.11% 0.0119 46.00);
+  --surface-secondary: oklch(25.70% 0.0179 46.00);
+  --surface-secondary-foreground: oklch(99.11% 0.0119 46.00);
+  --surface-tertiary: oklch(27.21% 0.0179 46.00);
+  --surface-tertiary-foreground: oklch(99.11% 0.0119 46.00);
+  --warning: oklch(82.03% 0.1421 51.40);
+  --warning-foreground: oklch(21.03% 0.0059 51.40);
+}
+
+body {
+  font-family: var(--font-sans);
+}
+
+/* Shiki dual-theme: light by default; the .dark class flips to the dark palette.
+   Background is transparent so the code blends into its card instead of showing
+   Shiki's own theme background; spans just carry color (setting a bg on every
+   span caused the muddy double-background in dark mode). */
+.shiki {
+  margin: 0;
+  padding: 0.75rem 0;
+  background-color: transparent;
+  overflow-x: auto;
+  font-size: 0.8125rem;
+  line-height: 1.6;
+}
+/* Flex column turns each `.line` span into its own row and collapses the
+   whitespace-only newline text nodes between them. A CSS counter renders the
+   gutter via ::before, so line numbers are never part of a copy selection. */
+.shiki code {
+  counter-reset: sh-line;
+  display: flex;
+  flex-direction: column;
+  width: max-content;
+  min-width: 100%;
+}
+.shiki .line {
+  counter-increment: sh-line;
+  padding-right: 1rem;
+}
+.shiki .line::before {
+  content: counter(sh-line);
+  display: inline-block;
+  width: 3rem;
+  margin-right: 1rem;
+  padding-right: 0.75rem;
+  text-align: right;
+  color: var(--muted);
+  user-select: none;
+  -webkit-user-select: none;
+}
+/* Shiki emits a trailing empty `.line` for a file's final newline; the header
+   line count excludes it, so hide it to keep the gutter in sync. */
+.shiki .line:last-child:empty {
+  display: none;
+}
+.shiki span {
+  color: var(--shiki-light);
+}
+.dark .shiki span {
+  color: var(--shiki-dark);
+}
+
+/* Diff token colors: the injected shiki token spans carry inline --shiki-* vars
+   but need a rule to bind them to `color` (they have no .shiki ancestor). */
+.shiki-tokens span {
+  color: var(--shiki-light);
+}
+.dark .shiki-tokens span {
+  color: var(--shiki-dark);
+}
+
+/* Diff line colors (theme tokens; green/red foregrounds double as the stat-bar
+   squares and +/- counts). */
+:root {
+  --diff-add-fg: #1a7f37;
+  --diff-del-fg: #cf222e;
+  --diff-add-bg: rgba(26, 127, 55, 0.12);
+  --diff-del-bg: rgba(207, 34, 46, 0.12);
+}
+.dark {
+  --diff-add-fg: #3fb950;
+  --diff-del-fg: #f85149;
+  --diff-add-bg: rgba(63, 185, 80, 0.15);
+  --diff-del-bg: rgba(248, 81, 73, 0.15);
+}
+.diff-add {
+  background-color: var(--diff-add-bg);
+}
+.diff-del {
+  background-color: var(--diff-del-bg);
+}
+.diff-compact {
+  line-height: 1.3;
+}
