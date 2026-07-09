@@ -318,12 +318,11 @@ async fn post_receive_pack(
 #[cfg(test)]
 mod tests {
     use super::PushConfig;
-    use crate::handlers::{AppState, WebCommitConfig};
+    use crate::handlers::test_app_state;
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
     use gitfee_git::Store;
     use http_body_util::BodyExt;
-    use std::sync::Arc;
     use tower::ServiceExt;
 
     #[test]
@@ -350,24 +349,16 @@ mod tests {
         repo.commit(Some("refs/heads/main"), &sig, &sig, "init", &tree, &[]).unwrap();
     }
 
-    fn app_with_seed(tmp: &tempfile::TempDir) -> axum::Router {
+    async fn app_with_seed(tmp: &tempfile::TempDir) -> axum::Router {
         seed(tmp.path(), "demo", "hello");
-        let state = AppState {
-            store: Arc::new(Store::new(tmp.path())),
-            push: PushConfig::disabled(),
-            web_commit: WebCommitConfig::test(),
-        };
+        let state = test_app_state(Store::new(tmp.path()), PushConfig::disabled()).await;
         crate::handlers::router(state)
     }
 
-    fn app_push_enabled(tmp: &tempfile::TempDir, create: bool) -> axum::Router {
+    async fn app_push_enabled(tmp: &tempfile::TempDir, create: bool) -> axum::Router {
         seed(tmp.path(), "demo", "hello");
         let push = crate::git_http::PushConfig { user: "alice".into(), token: "s3cret".into(), create };
-        let state = AppState {
-            store: std::sync::Arc::new(Store::new(tmp.path())),
-            push,
-            web_commit: WebCommitConfig::test(),
-        };
+        let state = test_app_state(Store::new(tmp.path()), push).await;
         crate::handlers::router(state)
     }
 
@@ -386,7 +377,7 @@ mod tests {
     #[tokio::test]
     async fn info_refs_advertises_upload_pack() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let app = app_with_seed(&tmp);
+        let app = app_with_seed(&tmp).await;
         let res = app
             .oneshot(
                 Request::builder()
@@ -409,7 +400,7 @@ mod tests {
     #[tokio::test]
     async fn info_refs_rejects_receive_pack() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let app = app_with_seed(&tmp);
+        let app = app_with_seed(&tmp).await;
         let res = app
             .oneshot(
                 Request::builder()
@@ -425,7 +416,7 @@ mod tests {
     #[tokio::test]
     async fn receive_pack_info_refs_requires_auth() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let app = app_push_enabled(&tmp, true);
+        let app = app_push_enabled(&tmp, true).await;
         let res = app
             .oneshot(
                 Request::builder()
@@ -445,7 +436,7 @@ mod tests {
     #[tokio::test]
     async fn receive_pack_info_refs_wrong_creds_is_401() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let app = app_push_enabled(&tmp, true);
+        let app = app_push_enabled(&tmp, true).await;
         let res = app
             .oneshot(
                 Request::builder()
@@ -462,7 +453,7 @@ mod tests {
     #[tokio::test]
     async fn receive_pack_info_refs_disabled_is_403() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let app = app_with_seed(&tmp); // push disabled
+        let app = app_with_seed(&tmp).await; // push disabled
         let res = app
             .oneshot(
                 Request::builder()
@@ -479,7 +470,7 @@ mod tests {
     #[tokio::test]
     async fn receive_pack_info_refs_good_creds_advertises() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let app = app_push_enabled(&tmp, true);
+        let app = app_push_enabled(&tmp, true).await;
         let res = app
             .oneshot(
                 Request::builder()
@@ -503,7 +494,7 @@ mod tests {
     #[tokio::test]
     async fn info_refs_missing_repo_is_404() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let app = app_with_seed(&tmp);
+        let app = app_with_seed(&tmp).await;
         let res = app
             .oneshot(
                 Request::builder()
@@ -519,7 +510,7 @@ mod tests {
     #[tokio::test]
     async fn upload_pack_wrong_content_type_is_415() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let app = app_with_seed(&tmp);
+        let app = app_with_seed(&tmp).await;
         let res = app
             .oneshot(
                 Request::builder()
@@ -537,7 +528,7 @@ mod tests {
     #[tokio::test]
     async fn upload_pack_missing_repo_is_404() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let app = app_with_seed(&tmp);
+        let app = app_with_seed(&tmp).await;
         let res = app
             .oneshot(
                 Request::builder()
@@ -555,7 +546,7 @@ mod tests {
     #[tokio::test]
     async fn upload_pack_accepts_gzip_body() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let app = app_with_seed(&tmp);
+        let app = app_with_seed(&tmp).await;
         let gz = gzip(b"0000");
         let res = app
             .oneshot(
@@ -576,7 +567,7 @@ mod tests {
     #[tokio::test]
     async fn upload_pack_corrupt_gzip_is_400() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let app = app_with_seed(&tmp);
+        let app = app_with_seed(&tmp).await;
         let res = app
             .oneshot(
                 Request::builder()
@@ -595,7 +586,7 @@ mod tests {
     #[tokio::test]
     async fn upload_pack_oversized_gzip_is_413() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let app = app_with_seed(&tmp);
+        let app = app_with_seed(&tmp).await;
         // Decompresses to just over MAX_DECOMPRESSED (50 MiB) of zeros.
         let big = vec![0u8; (50 * 1024 * 1024) + 1];
         let gz = gzip(&big);
@@ -617,11 +608,7 @@ mod tests {
     async fn serve_seeded() -> (std::net::SocketAddr, tempfile::TempDir) {
         let tmp = tempfile::TempDir::new().unwrap();
         seed(tmp.path(), "demo", "hello");
-        let state = AppState {
-            store: Arc::new(Store::new(tmp.path())),
-            push: PushConfig::disabled(),
-            web_commit: WebCommitConfig::test(),
-        };
+        let state = test_app_state(Store::new(tmp.path()), PushConfig::disabled()).await;
         let app = crate::handlers::router(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -667,7 +654,7 @@ mod tests {
     #[tokio::test]
     async fn receive_pack_post_requires_auth() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let app = app_push_enabled(&tmp, true);
+        let app = app_push_enabled(&tmp, true).await;
         let res = app
             .oneshot(
                 Request::builder()
@@ -685,7 +672,7 @@ mod tests {
     #[tokio::test]
     async fn receive_pack_post_wrong_content_type_is_415() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let app = app_push_enabled(&tmp, true);
+        let app = app_push_enabled(&tmp, true).await;
         let res = app
             .oneshot(
                 Request::builder()
@@ -704,7 +691,7 @@ mod tests {
     #[tokio::test]
     async fn receive_pack_post_missing_repo_create_off_is_404() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let app = app_push_enabled(&tmp, false); // create disabled
+        let app = app_push_enabled(&tmp, false).await; // create disabled
         let res = app
             .oneshot(
                 Request::builder()
@@ -731,11 +718,7 @@ mod tests {
             token: token.into(),
             create,
         };
-        let state = AppState {
-            store: std::sync::Arc::new(Store::new(tmp.path())),
-            push,
-            web_commit: WebCommitConfig::test(),
-        };
+        let state = test_app_state(Store::new(tmp.path()), push).await;
         let app = crate::handlers::router(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();

@@ -560,6 +560,7 @@ dependencies = [
  "base64",
  "flate2",
  "git2",
+ "gitfee-db",
  "gitfee-git",
  "http-body-util",
  "serde",

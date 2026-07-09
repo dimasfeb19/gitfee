@@ -4,6 +4,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router, routing::{get, put}};
+use gitfee_db::{Db, SessionStore};
 use gitfee_git::{BlobContent, CommitDetail, CommitInfo, GitError, RepoRef, RepoSummary, Store, TreeEntry};
 use serde::Deserialize;
 use serde_json::json;
@@ -27,6 +28,13 @@ pub struct AppState {
     pub store: Arc<Store>,
     pub push: PushConfig,
     pub web_commit: WebCommitConfig,
+    // wired here, read by auth handlers starting next task
+    #[allow(dead_code)]
+    pub db: Arc<Db>,
+    #[allow(dead_code)]
+    pub sessions: Arc<dyn SessionStore>,
+    #[allow(dead_code)]
+    pub session_ttl: i64,
 }
 
 pub fn router(state: AppState) -> Router {
@@ -165,6 +173,20 @@ async fn put_contents(
 }
 
 #[cfg(test)]
+pub(crate) async fn test_app_state(store: Store, push: PushConfig) -> AppState {
+    let db = Arc::new(Db::connect("sqlite::memory:").await.unwrap());
+    let sessions = Arc::new(gitfee_db::SqlSessions::new(&db));
+    AppState {
+        store: Arc::new(store),
+        push,
+        web_commit: WebCommitConfig::test(),
+        db,
+        sessions,
+        session_ttl: 3600,
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use axum::body::Body;
@@ -182,11 +204,7 @@ mod tests {
     async fn get_repos_returns_seeded_list() {
         let tmp = tempfile::TempDir::new().unwrap();
         seed(tmp.path(), "alice", "beta");
-        let state = AppState {
-            store: Arc::new(Store::new(tmp.path())),
-            push: PushConfig::disabled(),
-            web_commit: WebCommitConfig::test(),
-        };
+        let state = test_app_state(Store::new(tmp.path()), PushConfig::disabled()).await;
 
         let res = router(state)
             .oneshot(Request::builder().uri("/api/repos").body(Body::empty()).unwrap())
@@ -234,11 +252,7 @@ mod tests {
     async fn summary_tree_blob_commits_endpoints() {
         let tmp = tempfile::TempDir::new().unwrap();
         seed_with_commit(tmp.path(), "alice", "beta");
-        let state = AppState {
-            store: Arc::new(Store::new(tmp.path())),
-            push: PushConfig::disabled(),
-            web_commit: WebCommitConfig::test(),
-        };
+        let state = test_app_state(Store::new(tmp.path()), PushConfig::disabled()).await;
         let app = || router(state.clone());
 
         let (s, j) = get(app(), "/api/repos/alice/beta").await;
@@ -264,11 +278,7 @@ mod tests {
     #[tokio::test]
     async fn error_body_is_json() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let state = AppState {
-            store: Arc::new(Store::new(tmp.path())),
-            push: PushConfig::disabled(),
-            web_commit: WebCommitConfig::test(),
-        };
+        let state = test_app_state(Store::new(tmp.path()), PushConfig::disabled()).await;
 
         let (s, j) = get(router(state), "/api/repos/alice/ghost").await;
         assert_eq!(s, StatusCode::NOT_FOUND);
@@ -280,11 +290,7 @@ mod tests {
     async fn commit_detail_endpoint() {
         let tmp = tempfile::TempDir::new().unwrap();
         seed_with_commit(tmp.path(), "alice", "beta");
-        let state = AppState {
-            store: Arc::new(Store::new(tmp.path())),
-            push: PushConfig::disabled(),
-            web_commit: WebCommitConfig::test(),
-        };
+        let state = test_app_state(Store::new(tmp.path()), PushConfig::disabled()).await;
 
         // resolve the commit sha via the commits endpoint
         let (_s, list) = get(router(state.clone()), "/api/repos/alice/beta/commits/main").await;
@@ -313,19 +319,15 @@ mod tests {
         res.status()
     }
 
-    fn writable_state(root: &std::path::Path) -> AppState {
-        AppState {
-            store: Arc::new(Store::new(root)),
-            push: PushConfig { user: "u".into(), token: "t".into(), create: false },
-            web_commit: WebCommitConfig::test(),
-        }
+    async fn writable_state(root: &std::path::Path) -> AppState {
+        test_app_state(Store::new(root), PushConfig { user: "u".into(), token: "t".into(), create: false }).await
     }
 
     #[tokio::test]
     async fn put_contents_requires_auth() {
         let tmp = tempfile::TempDir::new().unwrap();
         seed_with_commit(tmp.path(), "alice", "beta");
-        let state = writable_state(tmp.path());
+        let state = writable_state(tmp.path()).await;
         let uri = "/api/repos/alice/beta/contents/main/new.txt";
         let body = serde_json::json!({ "message": "m", "content": "hi\n" });
         assert_eq!(put_json(router(state.clone()), uri, None, body.clone()).await, StatusCode::UNAUTHORIZED);
@@ -336,7 +338,7 @@ mod tests {
     async fn put_contents_creates_and_updates() {
         let tmp = tempfile::TempDir::new().unwrap();
         seed_with_commit(tmp.path(), "alice", "beta");
-        let state = writable_state(tmp.path());
+        let state = writable_state(tmp.path()).await;
         let create = serde_json::json!({ "message": "add", "content": "hi\n" });
         assert_eq!(
             put_json(router(state.clone()), "/api/repos/alice/beta/contents/main/new.txt", Some("u:t"), create).await,
@@ -354,15 +356,19 @@ mod tests {
     async fn put_contents_disabled_push_is_forbidden() {
         let tmp = tempfile::TempDir::new().unwrap();
         seed_with_commit(tmp.path(), "alice", "beta");
-        let state = AppState {
-            store: Arc::new(Store::new(tmp.path())),
-            push: PushConfig::disabled(),
-            web_commit: WebCommitConfig::test(),
-        };
+        let state = test_app_state(Store::new(tmp.path()), PushConfig::disabled()).await;
         let body = serde_json::json!({ "message": "m", "content": "hi\n" });
         assert_eq!(
             put_json(router(state), "/api/repos/alice/beta/contents/main/x.txt", Some("git:"), body).await,
             StatusCode::FORBIDDEN
         );
+    }
+
+    #[tokio::test]
+    async fn app_state_db_roundtrips() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = test_app_state(Store::new(tmp.path()), PushConfig::disabled()).await;
+        let u = state.db.create_user("alice", "a@e.co", "p").await.unwrap();
+        assert_eq!(state.db.find_user(u.id).await.unwrap().unwrap().username, "alice");
     }
 }
