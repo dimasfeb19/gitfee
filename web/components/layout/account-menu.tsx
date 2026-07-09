@@ -39,6 +39,13 @@ export function AccountMenu({ username }: { username: string }) {
             >
               New repository
             </Link>
+            <Link
+              href="/settings/tokens"
+              onClick={() => setOpen(false)}
+              className="block rounded-md px-3 py-1.5 text-sm text-foreground hover:bg-surface-secondary"
+            >
+              Access tokens
+            </Link>
             <button
               type="button"
               onClick={signOut}
