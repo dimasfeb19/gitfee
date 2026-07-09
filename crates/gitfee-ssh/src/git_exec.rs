@@ -1,5 +1,5 @@
 use crate::handler::Backend;
-use gitfee_db::{Access, Db, DbError, access_level};
+use gitfee_db::{Access, Db, DbError};
 use gitfee_git::Store;
 use russh::Channel;
 use russh::server::Msg;
@@ -53,12 +53,12 @@ pub async fn authorize(
 ) -> Result<PathBuf, String> {
     match svc {
         Service::Upload => {
-            let repo = db
-                .find_repo(owner, name)
+            let (repo, access) = db
+                .find_repo_visible_to(owner, name, Some(user_id))
                 .await
                 .map_err(|_| "internal error".to_string())?
                 .ok_or_else(|| "repository not found".to_string())?;
-            if access_level(&repo, Some(user_id), None) < Access::Read {
+            if access < Access::Read {
                 return Err("repository not found".to_string());
             }
             store
@@ -72,12 +72,11 @@ pub async fn authorize(
                 .map_err(|_| "internal error".to_string())?
                 .ok_or_else(|| "internal error".to_string())?;
             match db
-                .find_repo(owner, name)
+                .find_repo_visible_to(owner, name, Some(user.id))
                 .await
                 .map_err(|_| "internal error".to_string())?
             {
-                Some(repo) => {
-                    let access = access_level(&repo, Some(user.id), None);
+                Some((repo, access)) => {
                     if access < Access::Read {
                         return Err("repository not found".to_string());
                     }
@@ -283,5 +282,45 @@ mod tests {
         let public =
             authorize(&db, &store, true, &Service::Receive, "alice", "open", bob.id).await;
         assert_eq!(public, Err("you do not own this repository".to_string()));
+    }
+
+    #[tokio::test]
+    async fn write_collaborator_may_push_over_ssh() {
+        let (db, store, _tmp) = fixture().await;
+        let alice = db.create_user("alice", "a@e.co", "p").await.unwrap();
+        let bob = db.create_user("bob", "b@e.co", "p").await.unwrap();
+        let repo = db.create_repo(alice.id, "secret", "private").await.unwrap();
+        store.ensure_repo_path("alice", "secret").unwrap();
+        db.upsert_collaborator(&repo, bob.id, Access::Write).await.unwrap();
+
+        assert!(authorize(&db, &store, false, &Service::Receive, "alice", "secret", bob.id).await.is_ok());
+        assert!(authorize(&db, &store, false, &Service::Upload, "alice", "secret", bob.id).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn read_collaborator_may_fetch_but_not_push_over_ssh() {
+        let (db, store, _tmp) = fixture().await;
+        let alice = db.create_user("alice", "a@e.co", "p").await.unwrap();
+        let bob = db.create_user("bob", "b@e.co", "p").await.unwrap();
+        let repo = db.create_repo(alice.id, "secret", "private").await.unwrap();
+        store.ensure_repo_path("alice", "secret").unwrap();
+        db.upsert_collaborator(&repo, bob.id, Access::Read).await.unwrap();
+
+        assert!(authorize(&db, &store, false, &Service::Upload, "alice", "secret", bob.id).await.is_ok());
+        let err = authorize(&db, &store, false, &Service::Receive, "alice", "secret", bob.id).await.unwrap_err();
+        // He can see it, so the denial may admit the repo exists.
+        assert_eq!(err, "you do not own this repository");
+    }
+
+    #[tokio::test]
+    async fn stranger_still_cannot_see_a_private_repo_over_ssh() {
+        let (db, store, _tmp) = fixture().await;
+        let alice = db.create_user("alice", "a@e.co", "p").await.unwrap();
+        let bob = db.create_user("bob", "b@e.co", "p").await.unwrap();
+        db.create_repo(alice.id, "secret", "private").await.unwrap();
+        store.ensure_repo_path("alice", "secret").unwrap();
+
+        let err = authorize(&db, &store, false, &Service::Upload, "alice", "secret", bob.id).await.unwrap_err();
+        assert_eq!(err, "repository not found");
     }
 }
