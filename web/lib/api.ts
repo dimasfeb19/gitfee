@@ -1,13 +1,16 @@
 const BASE = process.env.GITFEE_API_URL ?? "http://127.0.0.1:8080";
 
 export type RepoRef = { owner: string; name: string };
+export type CollabRole = "read" | "write" | "admin";
 export type RepoSummary = {
   owner: string;
   name: string;
   default_branch: string | null;
   branches: string[];
   tags: string[];
+  viewer_access: CollabRole;
 };
+export type Collaborator = { username: string; role: CollabRole };
 export type EntryKind = "blob" | "tree";
 export type TreeEntry = { name: string; kind: EntryKind; size: number };
 export type BlobContent = {
@@ -332,3 +335,51 @@ export const getCommitDetail = (
   sha: string,
   token?: string | null,
 ) => apiGet<CommitDetail>(`/api/repos/${enc(owner)}/${enc(repo)}/commit/${enc(sha)}`, token);
+
+const collabPath = (owner: string, repo: string) =>
+  `/api/repos/${enc(owner)}/${enc(repo)}/collaborators`;
+
+export async function listCollaborators(
+  owner: string,
+  repo: string,
+  sessionToken: string,
+): Promise<Collaborator[]> {
+  const res = await fetch(`${BASE}${collabPath(owner, repo)}`, {
+    headers: { authorization: `Bearer ${sessionToken}` },
+    cache: "no-store",
+  });
+  if (!res.ok) return [];
+  return (await res.json().catch(() => [])) as Collaborator[];
+}
+
+export async function putCollaborator(
+  owner: string,
+  repo: string,
+  username: string,
+  role: CollabRole,
+  sessionToken: string,
+): Promise<{ ok: boolean; status: number; error?: string }> {
+  const res = await fetch(`${BASE}${collabPath(owner, repo)}/${enc(username)}`, {
+    method: "PUT",
+    headers: { "content-type": "application/json", authorization: `Bearer ${sessionToken}` },
+    body: JSON.stringify({ role }),
+    cache: "no-store",
+  });
+  if (res.ok) return { ok: true, status: res.status };
+  const data = (await res.json().catch(() => ({}))) as { error?: string };
+  return { ok: false, status: res.status, error: data.error ?? "grant_failed" };
+}
+
+export async function deleteCollaborator(
+  owner: string,
+  repo: string,
+  username: string,
+  sessionToken: string,
+): Promise<{ ok: boolean; status: number }> {
+  const res = await fetch(`${BASE}${collabPath(owner, repo)}/${enc(username)}`, {
+    method: "DELETE",
+    headers: { authorization: `Bearer ${sessionToken}` },
+    cache: "no-store",
+  });
+  return { ok: res.ok, status: res.status };
+}
