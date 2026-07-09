@@ -14,6 +14,8 @@ pub enum DbError {
     Conflict,
     #[error("invalid name")]
     InvalidName,
+    #[error("invalid ssh key")]
+    InvalidKey,
     #[error("unsupported database url")]
     UnsupportedUrl,
 }

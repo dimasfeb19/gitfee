@@ -93,6 +93,12 @@ impl Db {
                  name TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE, \
                  created_at {int} NOT NULL)"
             ),
+            format!(
+                "CREATE TABLE IF NOT EXISTS user_keys (\
+                 id {id_pk}, user_id {int} NOT NULL REFERENCES users(id), \
+                 name TEXT NOT NULL, algo TEXT NOT NULL, key_blob TEXT NOT NULL, \
+                 fingerprint TEXT NOT NULL UNIQUE, created_at {int} NOT NULL)"
+            ),
         ];
         for s in stmts {
             sqlx::query(&s).execute(&self.pool).await?;
@@ -113,7 +119,7 @@ pub(crate) mod tests {
     async fn connect_creates_tables() {
         let db = mem_db().await;
         // Querying each table with a trivial predicate succeeds once it exists.
-        for table in ["users", "repos", "sessions", "tokens"] {
+        for table in ["users", "repos", "sessions", "tokens", "user_keys"] {
             let sql = format!("SELECT COUNT(*) FROM {table}");
             let (count,): (i64,) = sqlx::query_as(&sql).fetch_one(&db.pool).await.unwrap();
             assert_eq!(count, 0);

@@ -1,5 +1,6 @@
 mod db;
 mod error;
+mod key;
 mod redis_session;
 mod repo;
 mod session;
@@ -8,6 +9,7 @@ mod user;
 
 pub use db::{Backend, Db};
 pub use error::DbError;
+pub use key::KeyInfo;
 pub use redis_session::RedisSessions;
 pub use repo::{Repo, RepoRef};
 pub use session::{SessionStore, SqlSessions, build_session_store};
