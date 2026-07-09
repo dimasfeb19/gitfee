@@ -3,7 +3,7 @@ mod error;
 mod git_http;
 mod handlers;
 
-use gitfee_db::{build_session_store, Db};
+use gitfee_db::{Db, build_session_store};
 use gitfee_git::Store;
 use handlers::{AppState, router};
 use std::sync::Arc;
@@ -18,7 +18,8 @@ async fn main() {
     let db = Arc::new(Db::connect(&db_url).await.expect("connect gitfee database"));
 
     let backend = std::env::var("GITFEE_SESSION_BACKEND").unwrap_or_else(|_| "sql".into());
-    let redis_url = std::env::var("GITFEE_REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6399".into());
+    let redis_url =
+        std::env::var("GITFEE_REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6399".into());
     let sessions = build_session_store(&backend, &db, &redis_url)
         .await
         .expect("build session store");
@@ -28,8 +29,6 @@ async fn main() {
         .unwrap_or(604800);
 
     let push = git_http::PushConfig {
-        user: std::env::var("GITFEE_PUSH_USER").unwrap_or_else(|_| "git".into()),
-        token: std::env::var("GITFEE_PUSH_TOKEN").unwrap_or_default(),
         create: std::env::var("GITFEE_PUSH_CREATE")
             .map(|v| git_http::parse_bool(&v))
             .unwrap_or(false),
