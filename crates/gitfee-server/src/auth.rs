@@ -1,12 +1,12 @@
 use crate::handlers::AppState;
 use axum::Json;
 use axum::Router;
-use axum::extract::{FromRequestParts, State};
+use axum::extract::{FromRequestParts, Path, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use gitfee_db::{DbError, User};
+use gitfee_db::{DbError, TokenInfo, User};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -17,7 +17,9 @@ pub struct AuthUser(pub User);
 /// Pull a bearer token out of the Authorization header.
 pub fn bearer(headers: &HeaderMap) -> Option<String> {
     let raw = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
-    let t = raw.strip_prefix("Bearer ").or_else(|| raw.strip_prefix("bearer "))?;
+    let t = raw
+        .strip_prefix("Bearer ")
+        .or_else(|| raw.strip_prefix("bearer "))?;
     Some(t.trim().to_string())
 }
 
@@ -33,17 +35,28 @@ pub fn db_error_response(e: &DbError) -> Response {
 }
 
 fn unauthorized() -> Response {
-    (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" }))).into_response()
+    (
+        StatusCode::UNAUTHORIZED,
+        Json(json!({ "error": "unauthorized" })),
+    )
+        .into_response()
 }
 
 fn internal() -> Response {
-    (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "internal" }))).into_response()
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(json!({ "error": "internal" })),
+    )
+        .into_response()
 }
 
 impl FromRequestParts<AppState> for AuthUser {
     type Rejection = Response;
 
-    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Self::Rejection> {
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
         let token = bearer(&parts.headers).ok_or_else(unauthorized)?;
         let uid = state
             .sessions
@@ -65,12 +78,18 @@ fn user_json(u: &User) -> serde_json::Value {
     json!({ "id": u.id, "username": u.username, "email": u.email })
 }
 
+fn token_info_json(t: &TokenInfo) -> serde_json::Value {
+    json!({ "id": t.id, "name": t.name, "created_at": t.created_at })
+}
+
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/auth/register", post(register))
         .route("/auth/login", post(login))
         .route("/auth/logout", post(logout))
         .route("/auth/me", get(me))
+        .route("/auth/tokens", post(create_token).get(list_tokens))
+        .route("/auth/tokens/{id}", axum::routing::delete(delete_token))
 }
 
 #[derive(Deserialize)]
@@ -86,8 +105,17 @@ struct LoginReq {
     password: String,
 }
 
+#[derive(Deserialize)]
+struct CreateTokenReq {
+    name: String,
+}
+
 async fn register(State(state): State<AppState>, Json(req): Json<RegisterReq>) -> Response {
-    let user = match state.db.create_user(&req.username, &req.email, &req.password).await {
+    let user = match state
+        .db
+        .create_user(&req.username, &req.email, &req.password)
+        .await
+    {
         Ok(u) => u,
         Err(e) => return db_error_response(&e),
     };
@@ -95,7 +123,11 @@ async fn register(State(state): State<AppState>, Json(req): Json<RegisterReq>) -
         Ok(t) => t,
         Err(_) => return internal(),
     };
-    (StatusCode::CREATED, Json(json!({ "token": token, "user": user_json(&user) }))).into_response()
+    (
+        StatusCode::CREATED,
+        Json(json!({ "token": token, "user": user_json(&user) })),
+    )
+        .into_response()
 }
 
 async fn login(State(state): State<AppState>, Json(req): Json<LoginReq>) -> Response {
@@ -107,7 +139,11 @@ async fn login(State(state): State<AppState>, Json(req): Json<LoginReq>) -> Resp
         Ok(t) => t,
         Err(_) => return internal(),
     };
-    (StatusCode::OK, Json(json!({ "token": token, "user": user_json(&user) }))).into_response()
+    (
+        StatusCode::OK,
+        Json(json!({ "token": token, "user": user_json(&user) })),
+    )
+        .into_response()
 }
 
 async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -122,25 +158,80 @@ async fn me(user: AuthUser) -> Response {
     (StatusCode::OK, Json(json!({ "user": user_json(&user.0) }))).into_response()
 }
 
+async fn create_token(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Json(req): Json<CreateTokenReq>,
+) -> Response {
+    match state.db.create_token(user.0.id, &req.name).await {
+        Ok((raw, info)) => {
+            let mut body = token_info_json(&info);
+            body["token"] = json!(raw);
+            (StatusCode::CREATED, Json(body)).into_response()
+        }
+        Err(e) => db_error_response(&e),
+    }
+}
+
+async fn list_tokens(State(state): State<AppState>, user: AuthUser) -> Response {
+    match state.db.list_tokens(user.0.id).await {
+        Ok(list) => {
+            let arr: Vec<serde_json::Value> = list.iter().map(token_info_json).collect();
+            (StatusCode::OK, Json(arr)).into_response()
+        }
+        Err(e) => db_error_response(&e),
+    }
+}
+
+async fn delete_token(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(id): Path<i64>,
+) -> Response {
+    match state.db.delete_token(user.0.id, id).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => db_error_response(&e),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use crate::handlers::{router, test_app_state};
     use crate::git_http::PushConfig;
-    use gitfee_git::Store;
+    use crate::handlers::{router, test_app_state};
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
+    use gitfee_git::Store;
     use http_body_util::BodyExt;
     use tower::ServiceExt;
 
-    async fn call(app: axum::Router, method: &str, uri: &str, bearer: Option<&str>, body: serde_json::Value) -> (StatusCode, serde_json::Value) {
-        let mut req = Request::builder().method(method).uri(uri).header("content-type", "application/json");
+    async fn call(
+        app: axum::Router,
+        method: &str,
+        uri: &str,
+        bearer: Option<&str>,
+        body: serde_json::Value,
+    ) -> (StatusCode, serde_json::Value) {
+        let mut req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("content-type", "application/json");
         if let Some(t) = bearer {
             req = req.header("authorization", format!("Bearer {t}"));
         }
-        let res = app.oneshot(req.body(Body::from(serde_json::to_vec(&body).unwrap())).unwrap()).await.unwrap();
+        let res = app
+            .oneshot(
+                req.body(Body::from(serde_json::to_vec(&body).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
         let status = res.status();
         let bytes = res.into_body().collect().await.unwrap().to_bytes();
-        let json = if bytes.is_empty() { serde_json::Value::Null } else { serde_json::from_slice(&bytes).unwrap() };
+        let json = if bytes.is_empty() {
+            serde_json::Value::Null
+        } else {
+            serde_json::from_slice(&bytes).unwrap()
+        };
         (status, json)
     }
 
@@ -150,34 +241,168 @@ mod tests {
         let state = test_app_state(Store::new(tmp.path()), PushConfig::disabled()).await;
         let app = || router(state.clone());
 
-        let (s, j) = call(app(), "POST", "/auth/register", None, serde_json::json!({"username":"alice","email":"a@e.co","password":"s3cret"})).await;
+        let (s, j) = call(
+            app(),
+            "POST",
+            "/auth/register",
+            None,
+            serde_json::json!({"username":"alice","email":"a@e.co","password":"s3cret"}),
+        )
+        .await;
         assert_eq!(s, StatusCode::CREATED);
         assert_eq!(j["user"]["username"], "alice");
         assert!(j["token"].as_str().is_some_and(|t| !t.is_empty()));
 
         // duplicate username -> 409
-        let (s, _) = call(app(), "POST", "/auth/register", None, serde_json::json!({"username":"alice","email":"a2@e.co","password":"x"})).await;
+        let (s, _) = call(
+            app(),
+            "POST",
+            "/auth/register",
+            None,
+            serde_json::json!({"username":"alice","email":"a2@e.co","password":"x"}),
+        )
+        .await;
         assert_eq!(s, StatusCode::CONFLICT);
 
-        let (s, j) = call(app(), "POST", "/auth/login", None, serde_json::json!({"username":"alice","password":"s3cret"})).await;
+        let (s, j) = call(
+            app(),
+            "POST",
+            "/auth/login",
+            None,
+            serde_json::json!({"username":"alice","password":"s3cret"}),
+        )
+        .await;
         assert_eq!(s, StatusCode::OK);
         let token = j["token"].as_str().unwrap().to_string();
 
         // bad password -> 401
-        let (s, _) = call(app(), "POST", "/auth/login", None, serde_json::json!({"username":"alice","password":"nope"})).await;
+        let (s, _) = call(
+            app(),
+            "POST",
+            "/auth/login",
+            None,
+            serde_json::json!({"username":"alice","password":"nope"}),
+        )
+        .await;
         assert_eq!(s, StatusCode::UNAUTHORIZED);
 
         // me with token -> 200; without -> 401
-        let (s, j) = call(app(), "GET", "/auth/me", Some(&token), serde_json::Value::Null).await;
+        let (s, j) = call(
+            app(),
+            "GET",
+            "/auth/me",
+            Some(&token),
+            serde_json::Value::Null,
+        )
+        .await;
         assert_eq!(s, StatusCode::OK);
         assert_eq!(j["user"]["username"], "alice");
         let (s, _) = call(app(), "GET", "/auth/me", None, serde_json::Value::Null).await;
         assert_eq!(s, StatusCode::UNAUTHORIZED);
 
         // logout revokes the session
-        let (s, _) = call(app(), "POST", "/auth/logout", Some(&token), serde_json::Value::Null).await;
+        let (s, _) = call(
+            app(),
+            "POST",
+            "/auth/logout",
+            Some(&token),
+            serde_json::Value::Null,
+        )
+        .await;
         assert_eq!(s, StatusCode::NO_CONTENT);
-        let (s, _) = call(app(), "GET", "/auth/me", Some(&token), serde_json::Value::Null).await;
+        let (s, _) = call(
+            app(),
+            "GET",
+            "/auth/me",
+            Some(&token),
+            serde_json::Value::Null,
+        )
+        .await;
         assert_eq!(s, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn token_crud_flow() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = test_app_state(Store::new(tmp.path()), PushConfig::disabled()).await;
+        let app = || router(state.clone());
+
+        // register to get a session
+        let (_s, j) = call(
+            app(),
+            "POST",
+            "/auth/register",
+            None,
+            serde_json::json!({"username":"alice","email":"a@e.co","password":"s3cret"}),
+        )
+        .await;
+        let session = j["token"].as_str().unwrap().to_string();
+
+        // no session -> 401 on every token route
+        let (s, _) = call(app(), "GET", "/auth/tokens", None, serde_json::Value::Null).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+
+        // create -> 201 with the raw token present exactly here
+        let (s, j) = call(
+            app(),
+            "POST",
+            "/auth/tokens",
+            Some(&session),
+            serde_json::json!({"name":"laptop"}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED);
+        assert!(
+            j["token"]
+                .as_str()
+                .is_some_and(|t| t.starts_with("gitfee_pat_"))
+        );
+        assert_eq!(j["name"], "laptop");
+        let id = j["id"].as_i64().unwrap();
+
+        // list -> 200, shows the token, no raw/hash field
+        let (s, j) = call(
+            app(),
+            "GET",
+            "/auth/tokens",
+            Some(&session),
+            serde_json::Value::Null,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(j.as_array().unwrap().len(), 1);
+        assert_eq!(j[0]["name"], "laptop");
+        assert!(j[0]["token"].is_null());
+
+        // blank name -> 400
+        let (s, _) = call(
+            app(),
+            "POST",
+            "/auth/tokens",
+            Some(&session),
+            serde_json::json!({"name":"  "}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+
+        // delete -> 204, then list is empty
+        let (s, _) = call(
+            app(),
+            "DELETE",
+            &format!("/auth/tokens/{id}"),
+            Some(&session),
+            serde_json::Value::Null,
+        )
+        .await;
+        assert_eq!(s, StatusCode::NO_CONTENT);
+        let (_s, j) = call(
+            app(),
+            "GET",
+            "/auth/tokens",
+            Some(&session),
+            serde_json::Value::Null,
+        )
+        .await;
+        assert!(j.as_array().unwrap().is_empty());
     }
 }
