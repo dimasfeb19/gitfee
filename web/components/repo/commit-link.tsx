@@ -4,7 +4,6 @@ import { useState } from "react";
 import NextLink from "next/link";
 import { Avatar, Tooltip } from "@heroui/react";
 import { GitCommitHorizontal } from "lucide-react";
-import { getCommitDetail } from "@/lib/api";
 import type { CommitDetail } from "@/lib/api";
 import { commitShaHref, initials } from "@/lib/utils";
 import { RelativeTime } from "@/components/ui/relative-time";
@@ -26,7 +25,9 @@ export function CommitLink({ owner, repo, sha }: { owner: string; repo: string; 
 
   const load = () => {
     if (detail || error) return;
-    getCommitDetail(owner, repo, sha)
+    const q = `owner=${encodeURIComponent(owner)}&repo=${encodeURIComponent(repo)}&sha=${encodeURIComponent(sha)}`;
+    fetch(`/api/commit?${q}`)
+      .then((r) => (r.ok ? (r.json() as Promise<CommitDetail>) : Promise.reject(new Error("load failed"))))
       .then(setDetail)
       .catch(() => setError(true));
   };
