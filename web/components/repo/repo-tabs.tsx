@@ -15,12 +15,19 @@ const PLACEHOLDER = [
   { key: "wiki", label: "Wiki", Icon: BookOpen },
   { key: "security", label: "Security", Icon: ShieldCheck },
   { key: "insights", label: "Insights", Icon: LineChart },
-  { key: "settings", label: "Settings", Icon: Settings },
 ];
 
 const TAB = "-mb-px flex items-center gap-2 whitespace-nowrap border-b-2 px-3 pb-2.5 pt-1 text-sm transition-colors";
 
-export function RepoTabs({ owner, repo }: { owner: string; repo: string }) {
+export function RepoTabs({
+  owner,
+  repo,
+  canAdmin = false,
+}: {
+  owner: string;
+  repo: string;
+  canAdmin?: boolean;
+}) {
   const pathname = usePathname();
   const codeActive =
     pathname === `/${owner}/${repo}` ||
@@ -49,6 +56,26 @@ export function RepoTabs({ owner, repo }: { owner: string; repo: string }) {
           <Icon className="size-4" /> {label}
         </span>
       ))}
+      {canAdmin ? (
+        <Link
+          href={`/${owner}/${repo}/settings/collaborators`}
+          className={`${TAB} ${
+            pathname.includes("/settings/")
+              ? "border-accent font-semibold text-foreground"
+              : "border-transparent text-muted hover:border-border hover:text-foreground"
+          }`}
+        >
+          <Settings className="size-4" /> Settings
+        </Link>
+      ) : (
+        <span
+          aria-disabled="true"
+          title="Not implemented yet"
+          className={`${TAB} cursor-default border-transparent text-muted hover:border-border`}
+        >
+          <Settings className="size-4" /> Settings
+        </span>
+      )}
     </nav>
   );
 }
