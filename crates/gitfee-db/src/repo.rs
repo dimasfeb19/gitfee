@@ -125,7 +125,7 @@ impl Db {
         }))
     }
 
-    pub async fn find_repo(&self, owner: &str, name: &str) -> Result<Option<Repo>, DbError> {
+    pub(crate) async fn find_repo(&self, owner: &str, name: &str) -> Result<Option<Repo>, DbError> {
         let owner = owner.to_ascii_lowercase();
         let name = name.to_ascii_lowercase();
         let row = sqlx::query_as::<_, (i64, i64, String, String, String)>(&rebind(

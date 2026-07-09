@@ -181,8 +181,8 @@ async fn authorize_push(
                 }
                 Err(gitfee_db::DbError::Conflict) => {
                     // created concurrently between the find and the insert; re-resolve
-                    match state.db.find_repo(owner, name).await {
-                        Ok(Some(r)) if r.owner_id == user.id => {
+                    match state.db.find_repo_visible_to(owner, name, Some(user.id)).await {
+                        Ok(Some((r, access))) if access >= Access::Write => {
                             return state
                                 .store
                                 .repo_path(&r.owner, &r.name)

@@ -330,7 +330,7 @@ async fn ssh_git_end_to_end() {
     );
     assert!(
         fx.db
-            .find_repo("alice", "somenewrepo")
+            .find_repo_visible_to("alice", "somenewrepo", None)
             .await
             .unwrap()
             .is_none(),
@@ -353,7 +353,7 @@ async fn ssh_git_end_to_end() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(
-        fx.db.find_repo("alice", "new").await.unwrap().is_some(),
+        fx.db.find_repo_visible_to("alice", "new", None).await.unwrap().is_some(),
         "push-create did not create the repo row"
     );
     let created = fx.root.join("alice").join("new.git");

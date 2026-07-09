@@ -497,7 +497,7 @@ mod tests {
         assert_eq!(s, StatusCode::CREATED);
         assert_eq!(j["owner"], "alice");
         assert_eq!(j["name"], "beta");
-        assert!(state.db.find_repo("alice", "beta").await.unwrap().is_some());
+        assert!(state.db.find_repo_visible_to("alice", "beta", None).await.unwrap().is_some());
         assert!(state.store.open("alice", "beta").is_ok());
 
         // second create of the same name -> 409
