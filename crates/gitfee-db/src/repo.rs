@@ -67,20 +67,6 @@ impl Db {
         self.find_repo(&owner, &name).await?.ok_or(DbError::Conflict)
     }
 
-    pub async fn list_repos(&self) -> Result<Vec<RepoRef>, DbError> {
-        let rows = sqlx::query_as::<_, (String, String)>(&rebind(
-            "SELECT u.username, r.name FROM repos r JOIN users u ON u.id = r.owner_id \
-             ORDER BY u.username, r.name",
-            self.kind,
-        ))
-        .fetch_all(&self.pool)
-        .await?;
-        Ok(rows
-            .into_iter()
-            .map(|(owner, name)| RepoRef { owner, name })
-            .collect())
-    }
-
     pub async fn list_repos_visible_to(
         &self,
         viewer: Option<i64>,
@@ -146,7 +132,7 @@ mod tests {
         let found = db.find_repo("alice", "hello").await.unwrap().unwrap();
         assert_eq!(found.owner_id, alice.id);
         assert!(db.find_repo("alice", "ghost").await.unwrap().is_none());
-        let list = db.list_repos().await.unwrap();
+        let list = db.list_repos_visible_to(None).await.unwrap();
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].owner, "alice");
     }

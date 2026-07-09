@@ -1,4 +1,5 @@
-use crate::auth::{db_error_response, AuthUser};
+use crate::access::ReadableRepo;
+use crate::auth::{db_error_response, AuthUser, OptionalUser};
 use crate::error::ApiError;
 use crate::git_http::PushConfig;
 use axum::extract::{Path, Query, State};
@@ -50,8 +51,8 @@ fn default_per_page() -> usize {
     30
 }
 
-async fn list_repos(State(state): State<AppState>) -> Response {
-    match state.db.list_repos().await {
+async fn list_repos(State(state): State<AppState>, OptionalUser(viewer): OptionalUser) -> Response {
+    match state.db.list_repos_visible_to(viewer.map(|u| u.id)).await {
         Ok(rows) => {
             let refs: Vec<RepoRef> = rows
                 .into_iter()
@@ -63,16 +64,8 @@ async fn list_repos(State(state): State<AppState>) -> Response {
     }
 }
 
-async fn repo_summary(
-    State(state): State<AppState>,
-    Path((owner, repo)): Path<(String, String)>,
-) -> Response {
-    match state.db.find_repo(&owner, &repo).await {
-        Ok(Some(_)) => {}
-        Ok(None) => return ApiError(GitError::RepoNotFound).into_response(),
-        Err(_) => return commit_error(StatusCode::INTERNAL_SERVER_ERROR, "internal"),
-    }
-    match state.store.open(&owner, &repo).and_then(|r| r.summary()) {
+async fn repo_summary(State(state): State<AppState>, ReadableRepo(repo): ReadableRepo) -> Response {
+    match state.store.open(&repo.owner, &repo.name).and_then(|r| r.summary()) {
         Ok(s) => (StatusCode::OK, Json(s)).into_response(),
         Err(e) => ApiError(e).into_response(),
     }
@@ -105,43 +98,48 @@ async fn create_repo(
 
 async fn tree_root(
     State(state): State<AppState>,
-    Path((owner, repo, r#ref)): Path<(String, String, String)>,
+    ReadableRepo(repo): ReadableRepo,
+    Path((_, _, r#ref)): Path<(String, String, String)>,
 ) -> Result<Json<Vec<TreeEntry>>, ApiError> {
-    let r = state.store.open(&owner, &repo)?;
+    let r = state.store.open(&repo.owner, &repo.name)?;
     Ok(Json(r.tree(&r#ref, "")?))
 }
 
 async fn tree_path(
     State(state): State<AppState>,
-    Path((owner, repo, r#ref, path)): Path<(String, String, String, String)>,
+    ReadableRepo(repo): ReadableRepo,
+    Path((_, _, r#ref, path)): Path<(String, String, String, String)>,
 ) -> Result<Json<Vec<TreeEntry>>, ApiError> {
-    let r = state.store.open(&owner, &repo)?;
+    let r = state.store.open(&repo.owner, &repo.name)?;
     Ok(Json(r.tree(&r#ref, &path)?))
 }
 
 async fn blob(
     State(state): State<AppState>,
-    Path((owner, repo, r#ref, path)): Path<(String, String, String, String)>,
+    ReadableRepo(repo): ReadableRepo,
+    Path((_, _, r#ref, path)): Path<(String, String, String, String)>,
 ) -> Result<Json<BlobContent>, ApiError> {
-    let r = state.store.open(&owner, &repo)?;
+    let r = state.store.open(&repo.owner, &repo.name)?;
     Ok(Json(r.blob(&r#ref, &path)?))
 }
 
 async fn commits(
     State(state): State<AppState>,
-    Path((owner, repo, r#ref)): Path<(String, String, String)>,
+    ReadableRepo(repo): ReadableRepo,
+    Path((_, _, r#ref)): Path<(String, String, String)>,
     Query(p): Query<Pagination>,
 ) -> Result<Json<Vec<CommitInfo>>, ApiError> {
-    let r = state.store.open(&owner, &repo)?;
+    let r = state.store.open(&repo.owner, &repo.name)?;
     let per_page = p.per_page.clamp(1, 100);
     Ok(Json(r.commits(&r#ref, p.page.max(1), per_page)?))
 }
 
 async fn commit_detail(
     State(state): State<AppState>,
-    Path((owner, repo, sha)): Path<(String, String, String)>,
+    ReadableRepo(repo): ReadableRepo,
+    Path((_, _, sha)): Path<(String, String, String)>,
 ) -> Result<Json<CommitDetail>, ApiError> {
-    let r = state.store.open(&owner, &repo)?;
+    let r = state.store.open(&repo.owner, &repo.name)?;
     Ok(Json(r.commit_detail(&sha)?))
 }
 
@@ -237,10 +235,50 @@ mod tests {
             "T", "t@e.com", &git2::Time::new(1_700_000_000, 0),
         ).unwrap();
         let readme = repo.blob(b"# hi\n").unwrap();
+        let nested = repo.blob(b"nested\n").unwrap();
+        let mut sub = repo.treebuilder(None).unwrap();
+        sub.insert("nested.md", nested, git2::FileMode::Blob.into()).unwrap();
+        let subtree = sub.write().unwrap();
         let mut tb = repo.treebuilder(None).unwrap();
         tb.insert("README.md", readme, git2::FileMode::Blob.into()).unwrap();
+        tb.insert("dir", subtree, git2::FileMode::Tree.into()).unwrap();
         let tree = repo.find_tree(tb.write().unwrap()).unwrap();
         repo.commit(Some("refs/heads/main"), &sig, &sig, "init", &tree, &[]).unwrap();
+    }
+
+    async fn ensure_user(state: &AppState, name: &str) -> gitfee_db::User {
+        if let Some(u) = state.db.find_user_by_name(name).await.unwrap() {
+            return u;
+        }
+        state
+            .db
+            .create_user(name, &format!("{name}@e.co"), "p")
+            .await
+            .unwrap()
+    }
+
+    /// Bare repo on disk plus the `repos` row that now gates reading it.
+    async fn seed_repo(
+        state: &AppState,
+        root: &std::path::Path,
+        owner: &str,
+        name: &str,
+        visibility: &str,
+    ) {
+        let u = ensure_user(state, owner).await;
+        state.db.create_repo(u.id, name, visibility).await.unwrap();
+        seed_with_commit(root, owner, name);
+    }
+
+    async fn get_as(app: Router, uri: &str, bearer: Option<&str>) -> StatusCode {
+        let mut req = Request::builder().method("GET").uri(uri);
+        if let Some(t) = bearer {
+            req = req.header("authorization", format!("Bearer {t}"));
+        }
+        app.oneshot(req.body(Body::empty()).unwrap())
+            .await
+            .unwrap()
+            .status()
     }
 
     async fn get(app: Router, uri: &str) -> (StatusCode, serde_json::Value) {
@@ -259,12 +297,86 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn private_repo_reads_are_gated_on_every_endpoint() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = test_app_state(Store::new(tmp.path()), PushConfig::disabled()).await;
+        seed_repo(&state, tmp.path(), "alice", "secret", "private").await;
+        seed_repo(&state, tmp.path(), "alice", "open", "public").await;
+
+        let alice = state.db.find_user_by_name("alice").await.unwrap().unwrap();
+        let owner_session = state.sessions.create(alice.id, 3600).await.unwrap();
+        let bob = state.db.create_user("bob", "b@e.co", "p").await.unwrap();
+        let bob_session = state.sessions.create(bob.id, 3600).await.unwrap();
+
+        let app = || router(state.clone());
+
+        let endpoints = [
+            "/api/repos/alice/secret",
+            "/api/repos/alice/secret/tree/main",
+            "/api/repos/alice/secret/tree/main/dir",
+            "/api/repos/alice/secret/blob/main/README.md",
+            "/api/repos/alice/secret/commits/main",
+        ];
+        for uri in endpoints {
+            assert_eq!(get_as(app(), uri, None).await, StatusCode::NOT_FOUND, "anon {uri}");
+            assert_eq!(
+                get_as(app(), uri, Some(&bob_session)).await,
+                StatusCode::NOT_FOUND,
+                "bob {uri}"
+            );
+            assert_eq!(
+                get_as(app(), uri, Some(&owner_session)).await,
+                StatusCode::OK,
+                "owner {uri}"
+            );
+        }
+
+        // A public repo stays anonymously readable.
+        assert_eq!(
+            get_as(app(), "/api/repos/alice/open", None).await,
+            StatusCode::OK
+        );
+        // A repo with no row is unreadable even though it sits on disk.
+        seed_with_commit(tmp.path(), "alice", "orphan");
+        assert_eq!(
+            get_as(app(), "/api/repos/alice/orphan", None).await,
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    #[tokio::test]
+    async fn listing_hides_private_repos_from_strangers() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = test_app_state(Store::new(tmp.path()), PushConfig::disabled()).await;
+        seed_repo(&state, tmp.path(), "alice", "secret", "private").await;
+        seed_repo(&state, tmp.path(), "alice", "open", "public").await;
+        let alice = state.db.find_user_by_name("alice").await.unwrap().unwrap();
+        let session = state.sessions.create(alice.id, 3600).await.unwrap();
+
+        let (s, j) = get(router(state.clone()), "/api/repos").await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(j.as_array().unwrap().len(), 1);
+
+        let res = router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .uri("/api/repos")
+                    .header("authorization", format!("Bearer {session}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        let j: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(j.as_array().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
     async fn summary_tree_blob_commits_endpoints() {
         let tmp = tempfile::TempDir::new().unwrap();
-        seed_with_commit(tmp.path(), "alice", "beta");
         let state = test_app_state(Store::new(tmp.path()), PushConfig::disabled()).await;
-        let u = state.db.create_user("alice", "a@e.co", "p").await.unwrap();
-        state.db.create_repo(u.id, "beta", "public").await.unwrap();
+        seed_repo(&state, tmp.path(), "alice", "beta", "public").await;
         let app = || router(state.clone());
 
         let (s, j) = get(app(), "/api/repos/alice/beta").await;
@@ -273,7 +385,7 @@ mod tests {
 
         let (s, j) = get(app(), "/api/repos/alice/beta/tree/main").await;
         assert_eq!(s, StatusCode::OK);
-        assert_eq!(j[0]["name"], "README.md");
+        assert!(j.as_array().unwrap().iter().any(|e| e["name"] == "README.md"));
 
         let (s, j) = get(app(), "/api/repos/alice/beta/blob/main/README.md").await;
         assert_eq!(s, StatusCode::OK);
@@ -316,8 +428,7 @@ mod tests {
         // a bare repo on disk with no DB row must NOT be listed
         seed(tmp.path(), "ghost", "orphan");
         let state = test_app_state(Store::new(tmp.path()), PushConfig::disabled()).await;
-        let u = state.db.create_user("alice", "a@e.co", "p").await.unwrap();
-        state.db.create_repo(u.id, "beta", "public").await.unwrap();
+        seed_repo(&state, tmp.path(), "alice", "beta", "public").await;
 
         let (s, j) = get(router(state), "/api/repos").await;
         assert_eq!(s, StatusCode::OK);
@@ -367,8 +478,8 @@ mod tests {
     #[tokio::test]
     async fn commit_detail_endpoint() {
         let tmp = tempfile::TempDir::new().unwrap();
-        seed_with_commit(tmp.path(), "alice", "beta");
         let state = test_app_state(Store::new(tmp.path()), PushConfig::disabled()).await;
+        seed_repo(&state, tmp.path(), "alice", "beta", "public").await;
 
         // resolve the commit sha via the commits endpoint
         let (_s, list) = get(router(state.clone()), "/api/repos/alice/beta/commits/main").await;

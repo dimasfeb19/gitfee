@@ -78,11 +78,8 @@ impl FromRequestParts<AppState> for AuthUser {
 /// The viewer, if the request carries usable credentials. Absent, malformed,
 /// and unverifiable tokens all resolve to `None` rather than rejecting, so
 /// anonymous reads of public repos still succeed.
-// wired into a route by task 4
-#[allow(dead_code)]
 pub struct OptionalUser(pub Option<User>);
 
-#[allow(dead_code)]
 const PAT_PREFIX: &str = "gitfee_pat_";
 
 impl FromRequestParts<AppState> for OptionalUser {
