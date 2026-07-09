@@ -132,7 +132,7 @@ async fn authorize_read(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
     match repo {
-        Some(r) if access_level(&r, viewer.as_ref().map(|u| u.id)) >= Access::Read => {
+        Some(r) if access_level(&r, viewer.as_ref().map(|u| u.id), None) >= Access::Read => {
             state.store.repo_path(&r.owner, &r.name).map_err(map_path_err)
         }
         _ if viewer.is_none() => Err(unauthorized()),
@@ -156,7 +156,7 @@ async fn authorize_push(
     };
     match state.db.find_repo(owner, name).await {
         Ok(Some(repo)) => {
-            let access = access_level(&repo, Some(user.id));
+            let access = access_level(&repo, Some(user.id), None);
             if access < Access::Read {
                 return Err(StatusCode::NOT_FOUND.into_response());
             }

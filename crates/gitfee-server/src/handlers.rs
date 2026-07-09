@@ -168,7 +168,7 @@ async fn put_contents(
         Ok(None) => return commit_error(StatusCode::NOT_FOUND, "repo_not_found"),
         Err(_) => return commit_error(StatusCode::INTERNAL_SERVER_ERROR, "internal"),
     };
-    let access = access_level(&repo_row, Some(user.0.id));
+    let access = access_level(&repo_row, Some(user.0.id), None);
     if access < Access::Read {
         return commit_error(StatusCode::NOT_FOUND, "repo_not_found");
     }

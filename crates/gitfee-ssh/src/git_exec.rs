@@ -58,7 +58,7 @@ pub async fn authorize(
                 .await
                 .map_err(|_| "internal error".to_string())?
                 .ok_or_else(|| "repository not found".to_string())?;
-            if access_level(&repo, Some(user_id)) < Access::Read {
+            if access_level(&repo, Some(user_id), None) < Access::Read {
                 return Err("repository not found".to_string());
             }
             store
@@ -77,7 +77,7 @@ pub async fn authorize(
                 .map_err(|_| "internal error".to_string())?
             {
                 Some(repo) => {
-                    let access = access_level(&repo, Some(user.id));
+                    let access = access_level(&repo, Some(user.id), None);
                     if access < Access::Read {
                         return Err("repository not found".to_string());
                     }

@@ -48,7 +48,7 @@ impl FromRequestParts<AppState> for ReadableRepo {
             .await
             .map_err(|_| internal())?
             .ok_or_else(not_found)?;
-        if access_level(&repo, viewer.map(|u| u.id)) < Access::Read {
+        if access_level(&repo, viewer.map(|u| u.id), None) < Access::Read {
             return Err(not_found());
         }
         Ok(ReadableRepo(repo))

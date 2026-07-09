@@ -33,11 +33,22 @@ impl Access {
     }
 }
 
-pub fn access_level(repo: &Repo, viewer: Option<i64>) -> Access {
+/// The whole authorization policy. Every transport reaches a decision through
+/// this one function.
+pub fn access_level(repo: &Repo, viewer: Option<i64>, collab: Option<Access>) -> Access {
     match viewer {
         Some(id) if id == repo.owner_id => Access::Admin,
-        _ if repo.visibility == "public" => Access::Read,
-        _ => Access::None,
+        Some(_) => base(repo).max(collab.unwrap_or(Access::None)),
+        None => base(repo),
+    }
+}
+
+/// What a viewer gets from visibility alone, before any grant.
+fn base(repo: &Repo) -> Access {
+    if repo.visibility == "public" {
+        Access::Read
+    } else {
+        Access::None
     }
 }
 
@@ -58,20 +69,20 @@ mod tests {
 
     #[test]
     fn owner_is_admin_regardless_of_visibility() {
-        assert_eq!(access_level(&repo("public"), Some(7)), Access::Admin);
-        assert_eq!(access_level(&repo("private"), Some(7)), Access::Admin);
+        assert_eq!(access_level(&repo("public"), Some(7), None), Access::Admin);
+        assert_eq!(access_level(&repo("private"), Some(7), None), Access::Admin);
     }
 
     #[test]
     fn public_is_readable_by_anyone() {
-        assert_eq!(access_level(&repo("public"), None), Access::Read);
-        assert_eq!(access_level(&repo("public"), Some(99)), Access::Read);
+        assert_eq!(access_level(&repo("public"), None, None), Access::Read);
+        assert_eq!(access_level(&repo("public"), Some(99), None), Access::Read);
     }
 
     #[test]
     fn private_is_invisible_to_everyone_else() {
-        assert_eq!(access_level(&repo("private"), None), Access::None);
-        assert_eq!(access_level(&repo("private"), Some(99)), Access::None);
+        assert_eq!(access_level(&repo("private"), None, None), Access::None);
+        assert_eq!(access_level(&repo("private"), Some(99), None), Access::None);
     }
 
     #[test]
@@ -83,8 +94,8 @@ mod tests {
 
     #[test]
     fn owner_may_write_others_may_not() {
-        assert!(access_level(&repo("public"), Some(7)) >= Access::Write);
-        assert!(access_level(&repo("public"), Some(99)) < Access::Write);
+        assert!(access_level(&repo("public"), Some(7), None) >= Access::Write);
+        assert!(access_level(&repo("public"), Some(99), None) < Access::Write);
     }
 
     #[test]
@@ -98,5 +109,38 @@ mod tests {
         assert_eq!(Access::from_role_str("owner"), None);
         assert_eq!(Access::from_role_str("READ"), None);
         assert_eq!(Access::from_role_str(""), None);
+    }
+
+    #[test]
+    fn a_grant_raises_access() {
+        assert_eq!(access_level(&repo("private"), Some(99), Some(Access::Read)), Access::Read);
+        assert_eq!(access_level(&repo("private"), Some(99), Some(Access::Write)), Access::Write);
+        assert_eq!(access_level(&repo("private"), Some(99), Some(Access::Admin)), Access::Admin);
+    }
+
+    #[test]
+    fn a_grant_never_lowers_access() {
+        // A read grant on a public repo is a no-op, never a downgrade.
+        assert_eq!(access_level(&repo("public"), Some(99), Some(Access::Read)), Access::Read);
+        // And an absent grant leaves the visibility baseline untouched.
+        assert_eq!(access_level(&repo("public"), Some(99), None), Access::Read);
+        // An explicit zero grant is the identity for `max`, not a downgrade.
+        // This is the case that discriminates `base.max(grant)` from the
+        // naive `grant.unwrap_or(base)`.
+        assert_eq!(access_level(&repo("public"), Some(99), Some(Access::None)), Access::Read);
+        assert_eq!(access_level(&repo("private"), Some(99), Some(Access::None)), Access::None);
+    }
+
+    #[test]
+    fn owner_outranks_any_row() {
+        // Even a stray `read` row for the owner cannot demote them.
+        assert_eq!(access_level(&repo("private"), Some(7), Some(Access::Read)), Access::Admin);
+    }
+
+    #[test]
+    fn anonymous_is_unaffected_by_grants() {
+        // No viewer id means no row could have matched; a grant is meaningless.
+        assert_eq!(access_level(&repo("private"), None, Some(Access::Admin)), Access::None);
+        assert_eq!(access_level(&repo("public"), None, Some(Access::Admin)), Access::Read);
     }
 }

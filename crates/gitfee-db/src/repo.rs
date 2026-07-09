@@ -1,3 +1,4 @@
+use crate::access::{access_level, Access};
 use crate::db::{rebind, Db};
 use crate::error::DbError;
 use crate::user::valid_username;
@@ -74,9 +75,11 @@ impl Db {
         let rows = sqlx::query_as::<_, (String, String)>(&rebind(
             "SELECT u.username, r.name FROM repos r JOIN users u ON u.id = r.owner_id \
              WHERE r.visibility = 'public' OR r.owner_id = ? \
+                OR EXISTS (SELECT 1 FROM collaborators c WHERE c.repo_id = r.id AND c.user_id = ?) \
              ORDER BY u.username, r.name",
             self.kind,
         ))
+        .bind(viewer.unwrap_or(-1))
         .bind(viewer.unwrap_or(-1))
         .fetch_all(&self.pool)
         .await?;
@@ -84,6 +87,42 @@ impl Db {
             .into_iter()
             .map(|(owner, name)| RepoRef { owner, name })
             .collect())
+    }
+
+    /// Resolve a repo together with the viewer's access to it. Returning the
+    /// pair is the point: a caller cannot hold a repo and forget to compute
+    /// its access level, because it never receives one without the other.
+    ///
+    /// `None` means the repo does not exist. `Some((repo, Access::None))`
+    /// means it exists and the viewer may not see it.
+    pub async fn find_repo_visible_to(
+        &self,
+        owner: &str,
+        name: &str,
+        viewer: Option<i64>,
+    ) -> Result<Option<(Repo, Access)>, DbError> {
+        let owner = owner.to_ascii_lowercase();
+        let name = name.to_ascii_lowercase();
+        let row = sqlx::query_as::<_, (i64, i64, String, String, String, Option<String>)>(&rebind(
+            "SELECT r.id, r.owner_id, u.username, r.name, r.visibility, c.role \
+             FROM repos r \
+             JOIN users u ON u.id = r.owner_id \
+             LEFT JOIN collaborators c ON c.repo_id = r.id AND c.user_id = ? \
+             WHERE u.username = ? AND r.name = ?",
+            self.kind,
+        ))
+        .bind(viewer.unwrap_or(-1))
+        .bind(&owner)
+        .bind(&name)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|(id, owner_id, owner, name, visibility, role)| {
+            let repo = Repo { id, owner_id, owner, name, visibility };
+            // An unparseable role resolves to no grant: fail closed.
+            let collab = role.as_deref().and_then(Access::from_role_str);
+            let access = access_level(&repo, viewer, collab);
+            (repo, access)
+        }))
     }
 
     pub async fn find_repo(&self, owner: &str, name: &str) -> Result<Option<Repo>, DbError> {
@@ -198,6 +237,46 @@ mod tests {
 
         let as_alice = db.list_repos_visible_to(Some(alice.id)).await.unwrap();
         assert_eq!(as_alice.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn find_repo_visible_to_welds_access_to_the_repo() {
+        let db = mem_db().await;
+        let alice = db.create_user("alice", "a@e.co", "p").await.unwrap();
+        let bob = db.create_user("bob", "b@e.co", "p").await.unwrap();
+        let repo = db.create_repo(alice.id, "secret", "private").await.unwrap();
+
+        // Absent and unreadable are different states, and the write paths need
+        // to tell them apart to keep 403-vs-404 from becoming an oracle.
+        assert!(db.find_repo_visible_to("alice", "ghost", Some(bob.id)).await.unwrap().is_none());
+        let (_, access) = db.find_repo_visible_to("alice", "secret", Some(bob.id)).await.unwrap().unwrap();
+        assert_eq!(access, crate::Access::None);
+
+        db.upsert_collaborator(&repo, bob.id, crate::Access::Write).await.unwrap();
+        let (r, access) = db.find_repo_visible_to("alice", "secret", Some(bob.id)).await.unwrap().unwrap();
+        assert_eq!(access, crate::Access::Write);
+        assert_eq!(r.name, "secret");
+
+        let (_, access) = db.find_repo_visible_to("alice", "secret", Some(alice.id)).await.unwrap().unwrap();
+        assert_eq!(access, crate::Access::Admin);
+        let (_, access) = db.find_repo_visible_to("alice", "secret", None).await.unwrap().unwrap();
+        assert_eq!(access, crate::Access::None);
+    }
+
+    #[tokio::test]
+    async fn listing_includes_repos_you_collaborate_on() {
+        let db = mem_db().await;
+        let alice = db.create_user("alice", "a@e.co", "p").await.unwrap();
+        let bob = db.create_user("bob", "b@e.co", "p").await.unwrap();
+        let repo = db.create_repo(alice.id, "secret", "private").await.unwrap();
+
+        assert!(db.list_repos_visible_to(Some(bob.id)).await.unwrap().is_empty());
+        db.upsert_collaborator(&repo, bob.id, crate::Access::Read).await.unwrap();
+        let seen = db.list_repos_visible_to(Some(bob.id)).await.unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].name, "secret");
+        // A grant to bob must not make it visible to anyone else.
+        assert!(db.list_repos_visible_to(None).await.unwrap().is_empty());
     }
 
     #[tokio::test]
