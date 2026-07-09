@@ -19,10 +19,12 @@ export GITFEE_API_URL := "http://" + HOST + ":" + API_PORT
 export GITFEE_CLONE_BASE_URL := "http://" + HOST + ":" + API_PORT
 export PORT := WEB_PORT # Next.js dev/start binds this
 export GITFEE_PUSH_USER := "dev"
-export GITFEE_PUSH_TOKEN := "dev" # local-only dev push credential
-export GITFEE_PUSH_CREATE := "true" # push to a new <owner>/<repo> creates it
-export GITFEE_WEB_AUTHOR_NAME := "gitfee-web"
-export GITFEE_WEB_AUTHOR_EMAIL := "web@gitfee.local" # author for commits made in the web editor
+export GITFEE_PUSH_TOKEN := "dev" # local-only dev push credential (git smart-HTTP)
+export GITFEE_PUSH_CREATE := "false" # repos are created only through the authenticated API
+export GITFEE_DATABASE_URL := "sqlite://./data/gitfee.db"
+export GITFEE_SESSION_BACKEND := "sql" # sql | redis
+export GITFEE_REDIS_URL := "redis://" + HOST + ":6399"
+export GITFEE_SESSION_TTL_SECS := "604800" # 7 days; also the web session-cookie max-age
 
 # Run the API and web dev servers together.
 [parallel]
@@ -89,31 +91,45 @@ check: test lint web-check
 
 # --- infra / helpers ---
 
-# Start the postgres dev database (compose.yml).
+# Start the dev databases (postgres + redis) from compose.yml.
 [group("infra")]
 db-up:
     @docker compose up -d
 
-# Stop the postgres dev database.
+# Stop the dev databases (postgres + redis) from compose.yml.
 [group("infra")]
 db-down:
     @docker compose down
 
-# Seed a demo bare repo at data/repos/<owner>/<name>.git for local browsing.
+# Seed a demo user + repo via the authenticated API, then push an initial commit.
+# Requires the API to be running (`just api`) and `jq`/`curl` on PATH.
 [group("infra")]
 seed OWNER="demo" NAME="hello":
     #!/usr/bin/env bash
     set -euo pipefail
+    api="${GITFEE_API_URL:-http://127.0.0.1:4483}"
+    curl -sf -X POST "$api/auth/register" -H 'content-type: application/json' \
+      -d '{"username":"{{ OWNER }}","email":"{{ OWNER }}@gitfee.dev","password":"demo-password"}' \
+      >/dev/null 2>&1 || true
+    token="$(curl -sf -X POST "$api/auth/login" -H 'content-type: application/json' \
+      -d '{"username":"{{ OWNER }}","password":"demo-password"}' | jq -r .token)"
+    if [ -z "${token:-}" ] || [ "$token" = "null" ]; then
+        echo "login failed - is the API running? (run 'just api' first)"; exit 1
+    fi
+    code="$(curl -s -o /dev/null -w '%{http_code}' -X POST "$api/api/repos" \
+      -H "authorization: Bearer $token" -H 'content-type: application/json' \
+      -d '{"name":"{{ NAME }}"}')"
+    if [ "$code" != "201" ] && [ "$code" != "409" ]; then
+        echo "create repo failed (HTTP $code)"; exit 1
+    fi
     repo="data/repos/{{ OWNER }}/{{ NAME }}.git"
-    if [ -d "$repo" ]; then echo "$repo already exists"; exit 0; fi
-    mkdir -p "data/repos/{{ OWNER }}"
-    git init -q --bare "$repo"
+    if git -C "$repo" rev-parse HEAD >/dev/null 2>&1; then echo "$repo already seeded"; exit 0; fi
     tmp="$(mktemp -d)"
     git clone -q "$repo" "$tmp"
     cd "$tmp"
     printf '# %s\n\nSeeded demo repo.\n' "{{ NAME }}" > README.md
     git add .
-    git -c user.email=demo@gitfee.dev -c user.name=Demo commit -q -m "initial commit"
+    git -c user.email={{ OWNER }}@gitfee.dev -c user.name={{ OWNER }} commit -q -m "initial commit"
     git branch -M main
     git push -q origin main
-    echo "seeded $repo"
+    echo "seeded $repo (owner {{ OWNER }})"
