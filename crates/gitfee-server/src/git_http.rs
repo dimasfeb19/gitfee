@@ -548,6 +548,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn receive_pack_auth_ignores_basic_username() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (app, demo_tok, _mal) = push_fixture(&tmp, true).await;
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/demo/hello/info/refs?service=git-receive-pack")
+                    .header("authorization", basic_header("literally-anyone", &demo_tok))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
     async fn receive_pack_info_refs_non_owner_is_403() {
         let tmp = tempfile::TempDir::new().unwrap();
         let (app, _demo, mal_tok) = push_fixture(&tmp, true).await;
