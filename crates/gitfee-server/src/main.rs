@@ -1,5 +1,6 @@
 mod access;
 mod auth;
+mod collab;
 mod error;
 mod git_http;
 mod handlers;

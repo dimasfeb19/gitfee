@@ -32,6 +32,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/repos/{owner}/{repo}/commit/{sha}", get(commit_detail))
         .route("/api/repos/{owner}/{repo}/contents/{ref}/{*path}", put(put_contents))
         .merge(crate::auth::routes())
+        .merge(crate::collab::routes())
         .merge(crate::git_http::routes())
         .with_state(state)
 }

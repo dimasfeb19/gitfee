@@ -1,4 +1,4 @@
-use crate::auth::OptionalUser;
+use crate::auth::{AuthUser, OptionalUser};
 use crate::handlers::AppState;
 use axum::Json;
 use axum::extract::{FromRequestParts, Path};
@@ -56,5 +56,44 @@ impl FromRequestParts<AppState> for ReadableRepo {
             return Err(not_found());
         }
         Ok(ReadableRepo { repo, access })
+    }
+}
+
+/// A repo the viewer may administer. The ladder below is what keeps a 403 from
+/// telling a stranger that a private repo exists.
+pub struct AdminRepo(pub Repo);
+
+fn forbidden() -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        Json(json!({ "error": "forbidden", "message": "you may not administer this repository" })),
+    )
+        .into_response()
+}
+
+impl FromRequestParts<AppState> for AdminRepo {
+    type Rejection = Response;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let AuthUser(user) = AuthUser::from_request_parts(parts, state).await?;
+        let Path(params) = Path::<HashMap<String, String>>::from_request_parts(parts, state)
+            .await
+            .map_err(|_| not_found())?;
+        let (Some(owner), Some(name)) = (params.get("owner"), params.get("repo")) else {
+            return Err(not_found());
+        };
+        let found = state
+            .db
+            .find_repo_visible_to(owner, name, Some(user.id))
+            .await
+            .map_err(|_| internal())?;
+        match found {
+            Some((repo, access)) if access >= Access::Admin => Ok(AdminRepo(repo)),
+            Some((_, access)) if access >= Access::Read => Err(forbidden()),
+            _ => Err(not_found()),
+        }
     }
 }
