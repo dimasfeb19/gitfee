@@ -77,7 +77,11 @@ pub async fn authorize(
                 .map_err(|_| "internal error".to_string())?
             {
                 Some(repo) => {
-                    if access_level(&repo, Some(user.id)) < Access::Write {
+                    let access = access_level(&repo, Some(user.id));
+                    if access < Access::Read {
+                        return Err("repository not found".to_string());
+                    }
+                    if access < Access::Write {
                         return Err("you do not own this repository".to_string());
                     }
                     store
@@ -89,7 +93,7 @@ pub async fn authorize(
                         return Err("repository not found".to_string());
                     }
                     if !owner.eq_ignore_ascii_case(&user.username) {
-                        return Err("cannot create a repository in another namespace".to_string());
+                        return Err("repository not found".to_string());
                     }
                     let repo = match db.create_repo(user.id, name, "public").await {
                         Ok(r) => r,
@@ -237,4 +241,47 @@ async fn fail(channel: &Channel<Msg>, msg: &str) {
     let _ = channel.exit_status(1).await;
     let _ = channel.eof().await;
     let _ = channel.close().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn fixture() -> (Db, Store, tempfile::TempDir) {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        let store = Store::new(tmp.path());
+        (db, store, tmp)
+    }
+
+    #[tokio::test]
+    async fn receive_private_and_missing_are_indistinguishable() {
+        let (db, store, _tmp) = fixture().await;
+        let alice = db.create_user("alice", "a@e.co", "p").await.unwrap();
+        db.create_repo(alice.id, "secret", "private").await.unwrap();
+        let bob = db.create_user("bob", "b@e.co", "p").await.unwrap();
+
+        // rule 3: private repo bob cannot read
+        let private =
+            authorize(&db, &store, true, &Service::Receive, "alice", "secret", bob.id).await;
+        // rule 4: missing repo in another namespace, push-create on
+        let missing =
+            authorize(&db, &store, true, &Service::Receive, "alice", "ghost", bob.id).await;
+
+        assert_eq!(private, Err("repository not found".to_string()));
+        assert_eq!(private, missing);
+    }
+
+    #[tokio::test]
+    async fn receive_public_non_owner_stays_distinct() {
+        let (db, store, _tmp) = fixture().await;
+        let alice = db.create_user("alice", "a@e.co", "p").await.unwrap();
+        db.create_repo(alice.id, "open", "public").await.unwrap();
+        let bob = db.create_user("bob", "b@e.co", "p").await.unwrap();
+
+        // rule 2: public repo bob cannot write, but existence is public knowledge
+        let public =
+            authorize(&db, &store, true, &Service::Receive, "alice", "open", bob.id).await;
+        assert_eq!(public, Err("you do not own this repository".to_string()));
+    }
 }

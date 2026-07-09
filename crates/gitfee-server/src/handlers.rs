@@ -6,7 +6,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router, routing::{get, put}};
-use gitfee_db::{Db, SessionStore};
+use gitfee_db::{Access, Db, SessionStore, access_level};
 use gitfee_git::{BlobContent, CommitDetail, CommitInfo, GitError, RepoRef, Store, TreeEntry};
 use serde::Deserialize;
 use serde_json::json;
@@ -168,7 +168,11 @@ async fn put_contents(
         Ok(None) => return commit_error(StatusCode::NOT_FOUND, "repo_not_found"),
         Err(_) => return commit_error(StatusCode::INTERNAL_SERVER_ERROR, "internal"),
     };
-    if repo_row.owner_id != user.0.id {
+    let access = access_level(&repo_row, Some(user.0.id));
+    if access < Access::Read {
+        return commit_error(StatusCode::NOT_FOUND, "repo_not_found");
+    }
+    if access < Access::Write {
         return commit_error(StatusCode::FORBIDDEN, "forbidden");
     }
     let opened = match state.store.open(&repo_row.owner, &repo_row.name) {
@@ -496,12 +500,18 @@ mod tests {
     }
 
     async fn put_json(app: Router, uri: &str, bearer: Option<&str>, body: serde_json::Value) -> StatusCode {
+        put_full(app, uri, bearer, body).await.0
+    }
+
+    async fn put_full(app: Router, uri: &str, bearer: Option<&str>, body: serde_json::Value) -> (StatusCode, Vec<u8>) {
         let mut req = Request::builder().method("PUT").uri(uri).header("content-type", "application/json");
         if let Some(t) = bearer {
             req = req.header("authorization", format!("Bearer {t}"));
         }
         let res = app.oneshot(req.body(Body::from(serde_json::to_vec(&body).unwrap())).unwrap()).await.unwrap();
-        res.status()
+        let status = res.status();
+        let bytes = res.into_body().collect().await.unwrap().to_bytes().to_vec();
+        (status, bytes)
     }
 
     // builds state with alice owning an on-disk `alice/beta` repo, and returns her token
@@ -537,6 +547,35 @@ mod tests {
             put_json(router(state), "/api/repos/alice/beta/contents/main/new.txt", Some(&bob_token), body).await,
             StatusCode::FORBIDDEN
         );
+    }
+
+    #[tokio::test]
+    async fn put_contents_private_repo_is_indistinguishable_from_missing() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = test_app_state(Store::new(tmp.path()), PushConfig::disabled()).await;
+        seed_repo(&state, tmp.path(), "alice", "secret", "private").await;
+        // bob is a valid session who cannot read alice/secret
+        let bob = state.db.create_user("bob", "b@e.co", "p").await.unwrap();
+        let bob_token = state.sessions.create(bob.id, 3600).await.unwrap();
+        let body = serde_json::json!({ "message": "m", "content": "hi\n" });
+
+        let private = put_full(
+            router(state.clone()),
+            "/api/repos/alice/secret/contents/main/new.txt",
+            Some(&bob_token),
+            body.clone(),
+        )
+        .await;
+        let missing = put_full(
+            router(state),
+            "/api/repos/alice/ghost/contents/main/new.txt",
+            Some(&bob_token),
+            body,
+        )
+        .await;
+
+        assert_eq!(private.0, StatusCode::NOT_FOUND);
+        assert_eq!(private, missing);
     }
 
     #[tokio::test]

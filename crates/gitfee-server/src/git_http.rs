@@ -156,7 +156,11 @@ async fn authorize_push(
     };
     match state.db.find_repo(owner, name).await {
         Ok(Some(repo)) => {
-            if access_level(&repo, Some(user.id)) < Access::Write {
+            let access = access_level(&repo, Some(user.id));
+            if access < Access::Read {
+                return Err(StatusCode::NOT_FOUND.into_response());
+            }
+            if access < Access::Write {
                 return Err(StatusCode::FORBIDDEN.into_response());
             }
             state
@@ -169,7 +173,7 @@ async fn authorize_push(
                 return Err(StatusCode::NOT_FOUND.into_response());
             }
             if !owner.eq_ignore_ascii_case(&user.username) {
-                return Err(StatusCode::FORBIDDEN.into_response());
+                return Err(StatusCode::NOT_FOUND.into_response());
             }
             let repo = match state.db.create_repo(user.id, name, "public").await {
                 Ok(r) => r,
@@ -737,6 +741,47 @@ mod tests {
 
         assert_eq!(private.status(), StatusCode::NOT_FOUND);
         assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    }
+
+    async fn receive_info_refs(
+        app: axum::Router,
+        path: &str,
+        auth: &str,
+    ) -> axum::http::Response<Body> {
+        app.oneshot(
+            Request::builder()
+                .uri(format!("{path}/info/refs?service=git-receive-pack"))
+                .header("authorization", auth)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn push_to_private_is_indistinguishable_from_missing_with_create_on() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        // alice owns a private "secret"; bob is a stranger with a PAT; push-create ON.
+        let state = test_app_state(Store::new(tmp.path()), PushConfig { create: true }).await;
+        let alice = state.db.create_user("alice", "a@e.co", "p").await.unwrap();
+        state
+            .db
+            .create_repo(alice.id, "secret", "private")
+            .await
+            .unwrap();
+        seed(tmp.path(), "alice", "secret");
+        let bob = state.db.create_user("bob", "b@e.co", "p").await.unwrap();
+        let (bob_tok, _) = state.db.create_token(bob.id, "dev").await.unwrap();
+        let app = crate::handlers::router(state);
+        let auth = basic_header("bob", &bob_tok);
+
+        // rule 3 (private bob can't read) vs rule 4 (missing, other namespace, create on)
+        let private = receive_info_refs(app.clone(), "/alice/secret", &auth).await;
+        let missing = receive_info_refs(app, "/alice/ghost", &auth).await;
+
+        assert_eq!(private.status(), StatusCode::NOT_FOUND);
+        assert_eq!(private.status(), missing.status());
     }
 
     #[tokio::test]
