@@ -5,7 +5,7 @@ mod handlers;
 
 use gitfee_db::{build_session_store, Db};
 use gitfee_git::Store;
-use handlers::{AppState, WebCommitConfig, router};
+use handlers::{AppState, router};
 use std::sync::Arc;
 
 #[tokio::main]
@@ -34,14 +34,9 @@ async fn main() {
             .map(|v| git_http::parse_bool(&v))
             .unwrap_or(false),
     };
-    let web_commit = WebCommitConfig {
-        name: std::env::var("GITFEE_WEB_AUTHOR_NAME").unwrap_or_else(|_| "gitfee-web".into()),
-        email: std::env::var("GITFEE_WEB_AUTHOR_EMAIL").unwrap_or_else(|_| "web@gitfee.local".into()),
-    };
     let state = AppState {
         store: Arc::new(Store::new(repos_root)),
         push,
-        web_commit,
         db,
         sessions,
         session_ttl,

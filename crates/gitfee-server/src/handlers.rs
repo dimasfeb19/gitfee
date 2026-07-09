@@ -1,8 +1,8 @@
 use crate::auth::{db_error_response, AuthUser};
 use crate::error::ApiError;
-use crate::git_http::{check_push_auth, PushConfig};
+use crate::git_http::PushConfig;
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router, routing::{get, put}};
 use gitfee_db::{Db, SessionStore};
@@ -12,23 +12,9 @@ use serde_json::json;
 use std::sync::Arc;
 
 #[derive(Clone)]
-pub struct WebCommitConfig {
-    pub name: String,
-    pub email: String,
-}
-
-#[cfg(test)]
-impl WebCommitConfig {
-    pub fn test() -> Self {
-        WebCommitConfig { name: "gitfee-web".into(), email: "web@gitfee.local".into() }
-    }
-}
-
-#[derive(Clone)]
 pub struct AppState {
     pub store: Arc<Store>,
     pub push: PushConfig,
-    pub web_commit: WebCommitConfig,
     pub db: Arc<Db>,
     pub sessions: Arc<dyn SessionStore>,
     pub session_ttl: i64,
@@ -176,11 +162,16 @@ fn commit_error(code: StatusCode, slug: &str) -> Response {
 async fn put_contents(
     State(state): State<AppState>,
     Path((owner, repo, r#ref, path)): Path<(String, String, String, String)>,
-    headers: HeaderMap,
+    user: AuthUser,
     Json(req): Json<CommitFileRequest>,
 ) -> Response {
-    if let Err(resp) = check_push_auth(&state.push, &headers) {
-        return resp;
+    let repo_row = match state.db.find_repo(&owner, &repo).await {
+        Ok(Some(r)) => r,
+        Ok(None) => return commit_error(StatusCode::NOT_FOUND, "repo_not_found"),
+        Err(_) => return commit_error(StatusCode::INTERNAL_SERVER_ERROR, "internal"),
+    };
+    if repo_row.owner_id != user.0.id {
+        return commit_error(StatusCode::FORBIDDEN, "forbidden");
     }
     let opened = match state.store.open(&owner, &repo) {
         Ok(r) => r,
@@ -194,8 +185,8 @@ async fn put_contents(
         req.content.as_bytes(),
         req.base_sha.as_deref(),
         &req.message,
-        &state.web_commit.name,
-        &state.web_commit.email,
+        &user.0.username,
+        &user.0.email,
     ) {
         Ok(sha) => {
             let code = if created { StatusCode::CREATED } else { StatusCode::OK };
@@ -217,7 +208,6 @@ pub(crate) async fn test_app_state(store: Store, push: PushConfig) -> AppState {
     AppState {
         store: Arc::new(store),
         push,
-        web_commit: WebCommitConfig::test(),
         db,
         sessions,
         session_ttl: 3600,
@@ -394,61 +384,64 @@ mod tests {
         assert_eq!(s, StatusCode::NOT_FOUND);
     }
 
-    async fn put_json(app: Router, uri: &str, auth: Option<&str>, body: serde_json::Value) -> StatusCode {
+    async fn put_json(app: Router, uri: &str, bearer: Option<&str>, body: serde_json::Value) -> StatusCode {
         let mut req = Request::builder().method("PUT").uri(uri).header("content-type", "application/json");
-        if let Some(a) = auth {
-            use base64::{Engine, engine::general_purpose::STANDARD};
-            req = req.header("authorization", format!("Basic {}", STANDARD.encode(a)));
+        if let Some(t) = bearer {
+            req = req.header("authorization", format!("Bearer {t}"));
         }
-        let res = app
-            .oneshot(req.body(Body::from(serde_json::to_vec(&body).unwrap())).unwrap())
-            .await
-            .unwrap();
+        let res = app.oneshot(req.body(Body::from(serde_json::to_vec(&body).unwrap())).unwrap()).await.unwrap();
         res.status()
     }
 
-    async fn writable_state(root: &std::path::Path) -> AppState {
-        test_app_state(Store::new(root), PushConfig { user: "u".into(), token: "t".into(), create: false }).await
+    // builds state with alice owning an on-disk `alice/beta` repo, and returns her token
+    async fn owner_state(root: &std::path::Path) -> (AppState, String) {
+        let state = test_app_state(Store::new(root), PushConfig::disabled()).await;
+        let alice = state.db.create_user("alice", "a@e.co", "p").await.unwrap();
+        state.db.create_repo(alice.id, "beta", "public").await.unwrap();
+        let token = state.sessions.create(alice.id, 3600).await.unwrap();
+        (state, token)
     }
 
     #[tokio::test]
     async fn put_contents_requires_auth() {
         let tmp = tempfile::TempDir::new().unwrap();
         seed_with_commit(tmp.path(), "alice", "beta");
-        let state = writable_state(tmp.path()).await;
+        let (state, _token) = owner_state(tmp.path()).await;
         let uri = "/api/repos/alice/beta/contents/main/new.txt";
         let body = serde_json::json!({ "message": "m", "content": "hi\n" });
         assert_eq!(put_json(router(state.clone()), uri, None, body.clone()).await, StatusCode::UNAUTHORIZED);
-        assert_eq!(put_json(router(state.clone()), uri, Some("u:wrong"), body).await, StatusCode::UNAUTHORIZED);
+        assert_eq!(put_json(router(state), uri, Some("not-a-token"), body).await, StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]
-    async fn put_contents_creates_and_updates() {
+    async fn put_contents_forbidden_for_non_owner() {
         let tmp = tempfile::TempDir::new().unwrap();
         seed_with_commit(tmp.path(), "alice", "beta");
-        let state = writable_state(tmp.path()).await;
-        let create = serde_json::json!({ "message": "add", "content": "hi\n" });
-        assert_eq!(
-            put_json(router(state.clone()), "/api/repos/alice/beta/contents/main/new.txt", Some("u:t"), create).await,
-            StatusCode::CREATED
-        );
-        // creating over an existing path conflicts
-        let dup = serde_json::json!({ "message": "again", "content": "x" });
-        assert_eq!(
-            put_json(router(state.clone()), "/api/repos/alice/beta/contents/main/new.txt", Some("u:t"), dup).await,
-            StatusCode::CONFLICT
-        );
-    }
-
-    #[tokio::test]
-    async fn put_contents_disabled_push_is_forbidden() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        seed_with_commit(tmp.path(), "alice", "beta");
-        let state = test_app_state(Store::new(tmp.path()), PushConfig::disabled()).await;
+        let (state, _alice_token) = owner_state(tmp.path()).await;
+        // bob is a valid session but does not own alice/beta
+        let bob = state.db.create_user("bob", "b@e.co", "p").await.unwrap();
+        let bob_token = state.sessions.create(bob.id, 3600).await.unwrap();
         let body = serde_json::json!({ "message": "m", "content": "hi\n" });
         assert_eq!(
-            put_json(router(state), "/api/repos/alice/beta/contents/main/x.txt", Some("git:"), body).await,
+            put_json(router(state), "/api/repos/alice/beta/contents/main/new.txt", Some(&bob_token), body).await,
             StatusCode::FORBIDDEN
+        );
+    }
+
+    #[tokio::test]
+    async fn put_contents_owner_creates_then_conflicts() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        seed_with_commit(tmp.path(), "alice", "beta");
+        let (state, token) = owner_state(tmp.path()).await;
+        let create = serde_json::json!({ "message": "add", "content": "hi\n" });
+        assert_eq!(
+            put_json(router(state.clone()), "/api/repos/alice/beta/contents/main/new.txt", Some(&token), create).await,
+            StatusCode::CREATED
+        );
+        let dup = serde_json::json!({ "message": "again", "content": "x" });
+        assert_eq!(
+            put_json(router(state), "/api/repos/alice/beta/contents/main/new.txt", Some(&token), dup).await,
+            StatusCode::CONFLICT
         );
     }
 
