@@ -3,7 +3,10 @@ import { authMe, type SessionUser } from "@/lib/api";
 
 export const SESSION_COOKIE = "gitfee_session";
 
-const ttlSecs = () => Number(process.env.GITFEE_SESSION_TTL_SECS ?? "604800");
+const ttlSecs = () => {
+  const n = Number(process.env.GITFEE_SESSION_TTL_SECS ?? "604800");
+  return Number.isFinite(n) && n > 0 ? n : 604800;
+};
 
 export async function getSessionToken(): Promise<string | null> {
   return (await cookies()).get(SESSION_COOKIE)?.value ?? null;
