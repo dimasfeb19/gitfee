@@ -75,6 +75,40 @@ impl FromRequestParts<AppState> for AuthUser {
     }
 }
 
+/// The viewer, if the request carries usable credentials. Absent, malformed,
+/// and unverifiable tokens all resolve to `None` rather than rejecting, so
+/// anonymous reads of public repos still succeed.
+// wired into a route by task 4
+#[allow(dead_code)]
+pub struct OptionalUser(pub Option<User>);
+
+#[allow(dead_code)]
+const PAT_PREFIX: &str = "gitfee_pat_";
+
+impl FromRequestParts<AppState> for OptionalUser {
+    type Rejection = Response;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let Some(token) = bearer(&parts.headers) else {
+            return Ok(OptionalUser(None));
+        };
+        let uid = if token.starts_with(PAT_PREFIX) {
+            state.db.verify_token(&token).await
+        } else {
+            state.sessions.user_id(&token).await
+        };
+        let Some(uid) = uid.map_err(|_| internal())? else {
+            return Ok(OptionalUser(None));
+        };
+        Ok(OptionalUser(
+            state.db.find_user(uid).await.map_err(|_| internal())?,
+        ))
+    }
+}
+
 fn user_json(u: &User) -> serde_json::Value {
     json!({ "id": u.id, "username": u.username, "email": u.email })
 }
@@ -278,6 +312,50 @@ mod tests {
             serde_json::from_slice(&bytes).unwrap()
         };
         (status, json)
+    }
+
+    #[tokio::test]
+    async fn optional_user_resolves_session_pat_and_anonymous() {
+        use axum::routing::get;
+
+        async fn whoami(user: crate::auth::OptionalUser) -> String {
+            match user.0 {
+                Some(u) => u.username,
+                None => "anonymous".to_string(),
+            }
+        }
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = test_app_state(Store::new(tmp.path()), PushConfig::disabled()).await;
+        let alice = state.db.create_user("alice", "a@e.co", "p").await.unwrap();
+        let session = state.sessions.create(alice.id, 3600).await.unwrap();
+        let (pat, _) = state.db.create_token(alice.id, "dev").await.unwrap();
+
+        let app = || {
+            axum::Router::new()
+                .route("/whoami", get(whoami))
+                .with_state(state.clone())
+        };
+
+        let body = |bearer: Option<&str>| {
+            let mut req = Request::builder().method("GET").uri("/whoami");
+            if let Some(t) = bearer {
+                req = req.header("authorization", format!("Bearer {t}"));
+            }
+            let app = app();
+            async move {
+                let res = app.oneshot(req.body(Body::empty()).unwrap()).await.unwrap();
+                assert_eq!(res.status(), StatusCode::OK);
+                let bytes = res.into_body().collect().await.unwrap().to_bytes();
+                String::from_utf8(bytes.to_vec()).unwrap()
+            }
+        };
+
+        assert_eq!(body(Some(&session)).await, "alice");
+        assert_eq!(body(Some(&pat)).await, "alice");
+        assert_eq!(body(None).await, "anonymous");
+        assert_eq!(body(Some("gitfee_pat_garbage")).await, "anonymous");
+        assert_eq!(body(Some("not-a-real-session")).await, "anonymous");
     }
 
     #[tokio::test]
