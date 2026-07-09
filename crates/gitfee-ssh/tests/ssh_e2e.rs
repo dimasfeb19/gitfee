@@ -122,6 +122,8 @@ async fn serve_fixture() -> Fixture {
     let alice = db.create_user("alice", "a@e.co", "p").await.unwrap();
     db.create_repo(alice.id, "site", "public").await.unwrap();
     seed(&root, "alice", "site");
+    db.create_repo(alice.id, "vault", "private").await.unwrap();
+    seed(&root, "alice", "vault");
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr: SocketAddr = listener.local_addr().unwrap();
@@ -372,4 +374,45 @@ async fn ssh_git_end_to_end() {
         "clone with an unregistered key should have failed"
     );
     assert!(!deny_dir.join("README.md").exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_repo_is_not_clonable_by_a_stranger() {
+    let fx = serve_fixture().await;
+    let keys = tempfile::TempDir::new().unwrap();
+    let work = tempfile::TempDir::new().unwrap();
+
+    let (alice_key, alice_pub) = gen_keypair(keys.path(), "alice");
+    let (bob_key, bob_pub) = gen_keypair(keys.path(), "bob");
+
+    let alice = fx.db.find_user_by_name("alice").await.unwrap().unwrap();
+    fx.db.add_key(alice.id, "laptop", &alice_pub).await.unwrap();
+    let bob = fx.db.create_user("bob", "b@e.co", "p").await.unwrap();
+    fx.db.add_key(bob.id, "laptop", &bob_pub).await.unwrap();
+
+    let url = format!("ssh://git@127.0.0.1:{}/alice/vault.git", fx.port);
+
+    let bob_dest = work.path().join("bob-clone");
+    let out = git(
+        None,
+        &bob_key,
+        fx.port,
+        &["clone", &url, bob_dest.to_str().unwrap()],
+    )
+    .await;
+    assert!(!out.status.success(), "stranger cloned a private repo");
+
+    let alice_dest = work.path().join("alice-clone");
+    let out = git(
+        None,
+        &alice_key,
+        fx.port,
+        &["clone", &url, alice_dest.to_str().unwrap()],
+    )
+    .await;
+    assert!(
+        out.status.success(),
+        "owner could not clone their own repo: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }

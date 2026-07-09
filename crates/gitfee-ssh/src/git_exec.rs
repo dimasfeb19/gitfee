@@ -1,5 +1,5 @@
 use crate::handler::Backend;
-use gitfee_db::{Db, DbError};
+use gitfee_db::{Access, Db, DbError, access_level};
 use gitfee_git::Store;
 use russh::Channel;
 use russh::server::Msg;
@@ -41,9 +41,7 @@ pub fn parse_command(cmd: &str) -> Option<(Service, String, String)> {
 }
 
 /// Authorize the service for `user_id` and return the on-disk repo path.
-/// Mirrors the HTTP `authorize_push` ownership rules: reads are public to any
-/// authenticated user; receives require repo ownership, with push-create making
-/// a repo in the user's own namespace.
+/// Denial and absence are reported the same way.
 pub async fn authorize(
     db: &Db,
     store: &Store,
@@ -54,9 +52,19 @@ pub async fn authorize(
     user_id: i64,
 ) -> Result<PathBuf, String> {
     match svc {
-        Service::Upload => store
-            .repo_path(owner, name)
-            .map_err(|_| "repository not found".to_string()),
+        Service::Upload => {
+            let repo = db
+                .find_repo(owner, name)
+                .await
+                .map_err(|_| "internal error".to_string())?
+                .ok_or_else(|| "repository not found".to_string())?;
+            if access_level(&repo, Some(user_id)) < Access::Read {
+                return Err("repository not found".to_string());
+            }
+            store
+                .repo_path(&repo.owner, &repo.name)
+                .map_err(|_| "repository not found".to_string())
+        }
         Service::Receive => {
             let user = db
                 .find_user(user_id)
@@ -69,7 +77,7 @@ pub async fn authorize(
                 .map_err(|_| "internal error".to_string())?
             {
                 Some(repo) => {
-                    if repo.owner_id != user.id {
+                    if access_level(&repo, Some(user.id)) < Access::Write {
                         return Err("you do not own this repository".to_string());
                     }
                     store
