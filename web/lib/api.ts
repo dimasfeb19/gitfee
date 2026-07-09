@@ -208,6 +208,49 @@ export async function deleteToken(
   return { ok: res.ok, status: res.status };
 }
 
+export type KeyInfo = { id: number; name: string; algo: string; fingerprint: string; created_at: number };
+
+export type AddKeyResult =
+  | { ok: true; status: number; id: number; name: string; algo: string; fingerprint: string; created_at: number }
+  | { ok: false; status: number; error: string };
+
+export async function addKey(sessionToken: string, name: string, key: string): Promise<AddKeyResult> {
+  const res = await fetch(`${BASE}/auth/keys`, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${sessionToken}` },
+    body: JSON.stringify({ name, key }),
+    cache: "no-store",
+  });
+  const data = (await res.json().catch(() => ({}))) as {
+    id?: number; name?: string; algo?: string; fingerprint?: string; created_at?: number; error?: string;
+  };
+  if (res.ok && typeof data.id === "number") {
+    return {
+      ok: true, status: res.status, id: data.id, name: data.name ?? name,
+      algo: data.algo ?? "", fingerprint: data.fingerprint ?? "", created_at: data.created_at ?? 0,
+    };
+  }
+  return { ok: false, status: res.status, error: data.error ?? "add_failed" };
+}
+
+export async function listKeys(sessionToken: string): Promise<KeyInfo[]> {
+  const res = await fetch(`${BASE}/auth/keys`, {
+    headers: { authorization: `Bearer ${sessionToken}` },
+    cache: "no-store",
+  });
+  if (!res.ok) return [];
+  return (await res.json().catch(() => [])) as KeyInfo[];
+}
+
+export async function deleteKey(sessionToken: string, id: number): Promise<{ ok: boolean; status: number }> {
+  const res = await fetch(`${BASE}/auth/keys/${id}`, {
+    method: "DELETE",
+    headers: { authorization: `Bearer ${sessionToken}` },
+    cache: "no-store",
+  });
+  return { ok: res.ok, status: res.status };
+}
+
 export const getRepos = () => apiGet<RepoRef[]>(`/api/repos`);
 
 export const getRepoSummary = (owner: string, repo: string) =>
