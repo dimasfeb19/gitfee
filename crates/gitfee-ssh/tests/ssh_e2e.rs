@@ -234,19 +234,105 @@ async fn ssh_git_end_to_end() {
         .unwrap();
     assert_eq!(summary.summary().unwrap(), "owner change");
 
-    // 3) a non-owner (bob) pushing to alice/site is rejected.
-    let bob_work = work.path().join("bob_work");
-    local_repo_with_commit(&bob_work, "b.txt", b"b\n");
+    // 3) a non-owner (bob) can clone alice/site over ssh — reads are public to
+    //    any registered key, so upload-pack serves him — but cannot push back
+    //    even as a fast-forward. The rejection must be attributable to the
+    //    ownership gate, not to a non-fast-forward, so bob pushes a strict
+    //    fast-forward that would otherwise land.
+    let bob_clone = work.path().join("bob_clone");
     let out = git(
-        Some(&bob_work),
+        None,
         &bob_key,
         fx.port,
-        &["push", &url("/alice/site.git"), "main"],
+        &[
+            "clone",
+            &url("/alice/site.git"),
+            bob_clone.to_str().unwrap(),
+        ],
+    )
+    .await;
+    assert!(
+        out.status.success(),
+        "bob clone of a public repo failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // bob commits on top of alice's main: a would-be fast-forward push.
+    std::fs::write(bob_clone.join("bob.txt"), b"bob\n").unwrap();
+    for args in [
+        &["add", "."] as &[&str],
+        &[
+            "-c",
+            "user.name=B",
+            "-c",
+            "user.email=b@e.co",
+            "commit",
+            "-m",
+            "bob change",
+        ],
+    ] {
+        assert!(
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(&bob_clone)
+                .args(args)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let out = git(
+        Some(&bob_clone),
+        &bob_key,
+        fx.port,
+        &["push", "origin", "main"],
     )
     .await;
     assert!(
         !out.status.success(),
-        "non-owner push should have been rejected"
+        "non-owner fast-forward push should have been rejected by the ownership gate"
+    );
+    // The gate held: with it removed this fast-forward would have advanced main,
+    // so the tip must still be alice's last commit.
+    let bare = fx.root.join("alice").join("site.git");
+    let repo = git2::Repository::open_bare(&bare).unwrap();
+    let tip = repo
+        .find_reference("refs/heads/main")
+        .unwrap()
+        .peel_to_commit()
+        .unwrap();
+    assert_eq!(
+        tip.summary().unwrap(),
+        "owner change",
+        "the rejected push must not have advanced alice/site main"
+    );
+
+    // 3b) bob cannot push-to-create inside alice's namespace: the namespace
+    //     gate denies it and nothing is written to disk or the database.
+    let bob_ns = work.path().join("bob_ns");
+    local_repo_with_commit(&bob_ns, "x.txt", b"x\n");
+    let out = git(
+        Some(&bob_ns),
+        &bob_key,
+        fx.port,
+        &["push", &url("/alice/somenewrepo.git"), "main"],
+    )
+    .await;
+    assert!(
+        !out.status.success(),
+        "push-create into another user's namespace should have been rejected"
+    );
+    assert!(
+        !fx.root.join("alice").join("somenewrepo.git").exists(),
+        "a denied push-create must not create the bare repo on disk"
+    );
+    assert!(
+        fx.db
+            .find_repo("alice", "somenewrepo")
+            .await
+            .unwrap()
+            .is_none(),
+        "a denied push-create must not create a repo row"
     );
 
     // 4) push-to-create under alice's own namespace works.

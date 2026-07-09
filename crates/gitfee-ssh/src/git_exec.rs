@@ -190,14 +190,24 @@ pub async fn run(mut channel: Channel<Msg>, cmd: &str, backend: Backend, user_id
             std::future::pending::<()>().await;
         };
         let child_done = async {
-            let to_client = async {
-                let _ = copy(&mut child_stdout, &mut ch_stdout).await;
-            };
+            let to_client = async { copy(&mut child_stdout, &mut ch_stdout).await };
             let err_to_client = async {
                 let _ = copy(&mut child_stderr, &mut ch_stderr).await;
             };
-            tokio::join!(to_client, err_to_client);
-            child.wait().await.ok().and_then(|s| s.code()).unwrap_or(0) as u32
+            let (out_res, _) = tokio::join!(to_client, err_to_client);
+            // Drop the read halves so git can't block writing into a pipe whose
+            // consumer has gone away; a blocked write would otherwise wedge
+            // child.wait() forever and leak the task plus the git process.
+            drop(child_stdout);
+            drop(child_stderr);
+            // If streaming to the client failed part-way (client vanished
+            // mid-stream), make sure the child is reaped rather than left
+            // hanging. A clean EOF leaves git to exit on its own so its real
+            // status is preserved.
+            if out_res.is_err() && child.try_wait().ok().flatten().is_none() {
+                let _ = child.start_kill();
+            }
+            child.wait().await.ok().and_then(|s| s.code()).unwrap_or(1) as u32
         };
 
         tokio::select! {
