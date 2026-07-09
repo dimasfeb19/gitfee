@@ -28,12 +28,8 @@ pub struct AppState {
     pub store: Arc<Store>,
     pub push: PushConfig,
     pub web_commit: WebCommitConfig,
-    // wired here, read by auth handlers starting next task
-    #[allow(dead_code)]
     pub db: Arc<Db>,
-    #[allow(dead_code)]
     pub sessions: Arc<dyn SessionStore>,
-    #[allow(dead_code)]
     pub session_ttl: i64,
 }
 
@@ -47,6 +43,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/repos/{owner}/{repo}/commits/{ref}", get(commits))
         .route("/api/repos/{owner}/{repo}/commit/{sha}", get(commit_detail))
         .route("/api/repos/{owner}/{repo}/contents/{ref}/{*path}", put(put_contents))
+        .merge(crate::auth::routes())
         .merge(crate::git_http::routes())
         .with_state(state)
 }

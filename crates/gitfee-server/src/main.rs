@@ -1,3 +1,4 @@
+mod auth;
 mod error;
 mod git_http;
 mod handlers;
