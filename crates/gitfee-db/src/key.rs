@@ -129,7 +129,13 @@ mod tests {
         let alice = db.create_user("alice", "a@e.co", "p").await.unwrap();
         let info = db.add_key(alice.id, "laptop", KEY_A).await.unwrap();
         assert_eq!(info.name, "laptop");
-        assert!(info.fingerprint.starts_with("SHA256:"));
+        // pins the exact fingerprint ssh-keygen computes for KEY_A, so any
+        // divergence between our ssh-key version and russh's shows up here
+        // instead of only in an e2e test that depends on both being present.
+        assert_eq!(
+            info.fingerprint,
+            "SHA256:MvP85bltvuKVcHQZOZwOe8XDZF5aKHfZY2AuprV4EfI"
+        );
         assert_eq!(info.algo, "ssh-ed25519");
         assert_eq!(
             db.find_user_by_key_fingerprint(&info.fingerprint)

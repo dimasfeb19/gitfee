@@ -471,7 +471,8 @@ mod tests {
         assert_eq!(s, StatusCode::UNAUTHORIZED);
 
         // valid key -> 201 with fingerprint
-        let key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHe0Y62Q2my8QZcsHMXXjfOC2s7xoY3fXxIVclCHIHK8 dimfeb@DF19-Universe.local";
+        let key =
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHe0Y62Q2my8QZcsHMXXjfOC2s7xoY3fXxIVclCHIHK8 test";
         let (s, j) = call(
             app(),
             "POST",
