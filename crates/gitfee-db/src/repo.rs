@@ -34,6 +34,7 @@ impl Db {
         if !valid_username(name) {
             return Err(DbError::InvalidName);
         }
+        let name = name.to_ascii_lowercase();
         let vis = if visibility == "private" {
             "private"
         } else {
@@ -44,7 +45,7 @@ impl Db {
             self.kind,
         ))
         .bind(owner_id)
-        .bind(name)
+        .bind(&name)
         .bind(vis)
         .bind(now())
         .execute(&self.pool)
@@ -63,7 +64,7 @@ impl Db {
         .fetch_one(&self.pool)
         .await?
         .0;
-        self.find_repo(&owner, name).await?.ok_or(DbError::Conflict)
+        self.find_repo(&owner, &name).await?.ok_or(DbError::Conflict)
     }
 
     pub async fn list_repos(&self) -> Result<Vec<RepoRef>, DbError> {
@@ -81,14 +82,16 @@ impl Db {
     }
 
     pub async fn find_repo(&self, owner: &str, name: &str) -> Result<Option<Repo>, DbError> {
+        let owner = owner.to_ascii_lowercase();
+        let name = name.to_ascii_lowercase();
         let row = sqlx::query_as::<_, (i64, i64, String, String, String)>(&rebind(
             "SELECT r.id, r.owner_id, u.username, r.name, r.visibility \
              FROM repos r JOIN users u ON u.id = r.owner_id \
              WHERE u.username = ? AND r.name = ?",
             self.kind,
         ))
-        .bind(owner)
-        .bind(name)
+        .bind(&owner)
+        .bind(&name)
         .fetch_optional(&self.pool)
         .await?;
         Ok(row.map(|(id, owner_id, owner, name, visibility)| Repo {
@@ -98,6 +101,14 @@ impl Db {
             name,
             visibility,
         }))
+    }
+
+    pub async fn delete_repo(&self, repo_id: i64) -> Result<(), DbError> {
+        sqlx::query(&rebind("DELETE FROM repos WHERE id = ?", self.kind))
+            .bind(repo_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
     }
 }
 
@@ -140,6 +151,25 @@ mod tests {
             db.create_repo(a.id, "bad/name", "public").await,
             Err(crate::DbError::InvalidName)
         ));
+    }
+
+    #[tokio::test]
+    async fn repo_names_are_case_insensitive() {
+        let db = mem_db().await;
+        let a = db.create_user("alice", "a@e.co", "p").await.unwrap();
+        let r = db.create_repo(a.id, "Hello", "public").await.unwrap();
+        assert_eq!(r.name, "hello");
+        assert!(matches!(db.create_repo(a.id, "HELLO", "public").await, Err(crate::DbError::Conflict)));
+        assert!(db.find_repo("Alice", "hello").await.unwrap().is_some()); // lookup is case-insensitive too
+    }
+
+    #[tokio::test]
+    async fn delete_repo_removes_row() {
+        let db = mem_db().await;
+        let a = db.create_user("alice", "a@e.co", "p").await.unwrap();
+        let r = db.create_repo(a.id, "gone", "public").await.unwrap();
+        db.delete_repo(r.id).await.unwrap();
+        assert!(db.find_repo("alice", "gone").await.unwrap().is_none());
     }
 
     // Proves the ? -> $N rebind (db::rebind) actually works against a real

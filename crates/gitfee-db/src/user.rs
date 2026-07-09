@@ -69,12 +69,13 @@ impl Db {
         if !valid_username(username) {
             return Err(DbError::InvalidName);
         }
+        let username = username.to_ascii_lowercase();
         let hash = hash_password(password)?;
         let res = sqlx::query(&rebind(
             "INSERT INTO users (username, email, password_hash, created_at) VALUES (?, ?, ?, ?)",
             self.kind,
         ))
-        .bind(username)
+        .bind(&username)
         .bind(email)
         .bind(&hash)
         .bind(now())
@@ -86,17 +87,18 @@ impl Db {
             return Err(DbError::Conflict);
         }
         res?;
-        self.find_user_by_name(username)
+        self.find_user_by_name(&username)
             .await?
             .ok_or(DbError::Conflict)
     }
 
     pub async fn verify_login(&self, username: &str, password: &str) -> Result<User, DbError> {
+        let username = username.to_ascii_lowercase();
         let row = sqlx::query_as::<_, (i64, String, String, String)>(&rebind(
             "SELECT id, username, email, password_hash FROM users WHERE username = ?",
             self.kind,
         ))
-        .bind(username)
+        .bind(&username)
         .fetch_optional(&self.pool)
         .await?;
         match row {
@@ -130,11 +132,12 @@ impl Db {
     }
 
     pub async fn find_user_by_name(&self, username: &str) -> Result<Option<User>, DbError> {
+        let username = username.to_ascii_lowercase();
         let row = sqlx::query_as::<_, (i64, String, String)>(&rebind(
             "SELECT id, username, email FROM users WHERE username = ?",
             self.kind,
         ))
-        .bind(username)
+        .bind(&username)
         .fetch_optional(&self.pool)
         .await?;
         Ok(row.map(|(id, username, email)| User {
@@ -180,6 +183,18 @@ mod tests {
             db.create_user("carol", "c2@e.co", "p").await,
             Err(crate::DbError::Conflict)
         ));
+    }
+
+    #[tokio::test]
+    async fn usernames_are_case_insensitive() {
+        let db = mem_db().await;
+        let u = db.create_user("Bob", "b@e.co", "s3cret").await.unwrap();
+        assert_eq!(u.username, "bob"); // stored canonical-lowercase
+        // a case variant collides with the existing user
+        assert!(matches!(db.create_user("BOB", "b2@e.co", "x").await, Err(crate::DbError::Conflict)));
+        // login is case-insensitive on the username
+        let back = db.verify_login("BOB", "s3cret").await.unwrap();
+        assert_eq!(back.id, u.id);
     }
 
     #[tokio::test]

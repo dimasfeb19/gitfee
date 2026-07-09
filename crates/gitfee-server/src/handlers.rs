@@ -95,9 +95,9 @@ async fn create_repo(
         Ok(r) => r,
         Err(e) => return db_error_response(&e),
     };
-    if state.store.ensure_repo_path(&user.0.username, &req.name).is_err() {
-        // db row exists but disk init failed; surface as 500 (orphan row is
-        // acceptable for this slice, no filesystem->db reconciliation yet)
+    if state.store.ensure_repo_path(&repo.owner, &repo.name).is_err() {
+        // roll back the row so a failed disk init leaves no orphan repo
+        let _ = state.db.delete_repo(repo.id).await;
         return commit_error(StatusCode::INTERNAL_SERVER_ERROR, "internal");
     }
     (StatusCode::CREATED, Json(json!({ "owner": repo.owner, "name": repo.name }))).into_response()
@@ -173,7 +173,7 @@ async fn put_contents(
     if repo_row.owner_id != user.0.id {
         return commit_error(StatusCode::FORBIDDEN, "forbidden");
     }
-    let opened = match state.store.open(&owner, &repo) {
+    let opened = match state.store.open(&repo_row.owner, &repo_row.name) {
         Ok(r) => r,
         Err(_) => return commit_error(StatusCode::NOT_FOUND, "repo_not_found"),
     };
@@ -438,6 +438,11 @@ mod tests {
             put_json(router(state.clone()), "/api/repos/alice/beta/contents/main/new.txt", Some(&token), create).await,
             StatusCode::CREATED
         );
+        // the commit is attributed to the session user, not a shared web author
+        let git = git2::Repository::open_bare(tmp.path().join("alice").join("beta.git")).unwrap();
+        let head = git.head().unwrap().peel_to_commit().unwrap();
+        assert_eq!(head.author().name().unwrap(), "alice");
+        assert_eq!(head.author().email().unwrap(), "a@e.co");
         let dup = serde_json::json!({ "message": "again", "content": "x" });
         assert_eq!(
             put_json(router(state), "/api/repos/alice/beta/contents/main/new.txt", Some(&token), dup).await,
