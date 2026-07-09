@@ -2,7 +2,7 @@ import { Menu } from "lucide-react";
 import { BrandLink } from "@/components/ui/brand-link";
 import { RepoBreadcrumb } from "@/components/layout/repo-breadcrumb";
 import { SearchBox } from "@/components/ui/search-box";
-import { AvatarMenu } from "@/components/ui/avatar-menu";
+import { UserNav } from "@/components/layout/user-nav";
 import { ThemeSwitcher } from "@/components/ui/theme-switcher";
 
 export function GlobalHeader() {
@@ -16,7 +16,7 @@ export function GlobalHeader() {
           <SearchBox />
         </div>
         <ThemeSwitcher />
-        <AvatarMenu />
+        <UserNav />
       </div>
     </div>
   );
