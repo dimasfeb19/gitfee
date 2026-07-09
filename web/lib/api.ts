@@ -151,6 +151,63 @@ export async function createRepo(
   return { ok: false, status: res.status, error: data.error ?? "create_failed" };
 }
 
+export type TokenInfo = { id: number; name: string; created_at: number };
+
+export type CreateTokenResult =
+  | { ok: true; status: number; token: string; id: number; name: string; created_at: number }
+  | { ok: false; status: number; error: string };
+
+export async function createToken(
+  sessionToken: string,
+  name: string,
+): Promise<CreateTokenResult> {
+  const res = await fetch(`${BASE}/auth/tokens`, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${sessionToken}` },
+    body: JSON.stringify({ name }),
+    cache: "no-store",
+  });
+  const data = (await res.json().catch(() => ({}))) as {
+    token?: string;
+    id?: number;
+    name?: string;
+    created_at?: number;
+    error?: string;
+  };
+  if (res.ok && data.token && typeof data.id === "number") {
+    return {
+      ok: true,
+      status: res.status,
+      token: data.token,
+      id: data.id,
+      name: data.name ?? name,
+      created_at: data.created_at ?? 0,
+    };
+  }
+  return { ok: false, status: res.status, error: data.error ?? "create_failed" };
+}
+
+export async function listTokens(sessionToken: string): Promise<TokenInfo[]> {
+  const res = await fetch(`${BASE}/auth/tokens`, {
+    headers: { authorization: `Bearer ${sessionToken}` },
+    cache: "no-store",
+  });
+  if (!res.ok) return [];
+  return (await res.json().catch(() => [])) as TokenInfo[];
+}
+
+export async function deleteToken(
+  sessionToken: string,
+  id: number,
+): Promise<{ ok: boolean; status: number }> {
+  const res = await fetch(`${BASE}/auth/tokens/${id}`, {
+    method: "DELETE",
+    headers: { authorization: `Bearer ${sessionToken}` },
+    cache: "no-store",
+  });
+  return { ok: res.ok, status: res.status };
+}
+
 export const getRepos = () => apiGet<RepoRef[]>(`/api/repos`);
 
 export const getRepoSummary = (owner: string, repo: string) =>
