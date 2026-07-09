@@ -1,3 +1,4 @@
+use crate::auth::{db_error_response, AuthUser};
 use crate::error::ApiError;
 use crate::git_http::{check_push_auth, PushConfig};
 use axum::extract::{Path, Query, State};
@@ -5,7 +6,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router, routing::{get, put}};
 use gitfee_db::{Db, SessionStore};
-use gitfee_git::{BlobContent, CommitDetail, CommitInfo, GitError, RepoRef, RepoSummary, Store, TreeEntry};
+use gitfee_git::{BlobContent, CommitDetail, CommitInfo, GitError, RepoRef, Store, TreeEntry};
 use serde::Deserialize;
 use serde_json::json;
 use std::sync::Arc;
@@ -35,7 +36,7 @@ pub struct AppState {
 
 pub fn router(state: AppState) -> Router {
     Router::new()
-        .route("/api/repos", get(list_repos))
+        .route("/api/repos", get(list_repos).post(create_repo))
         .route("/api/repos/{owner}/{repo}", get(repo_summary))
         .route("/api/repos/{owner}/{repo}/tree/{ref}", get(tree_root))
         .route("/api/repos/{owner}/{repo}/tree/{ref}/{*path}", get(tree_path))
@@ -63,17 +64,57 @@ fn default_per_page() -> usize {
     30
 }
 
-async fn list_repos(State(state): State<AppState>) -> Result<Json<Vec<RepoRef>>, ApiError> {
-    let repos = state.store.list_repos()?;
-    Ok(Json(repos))
+async fn list_repos(State(state): State<AppState>) -> Response {
+    match state.db.list_repos().await {
+        Ok(rows) => {
+            let refs: Vec<RepoRef> = rows
+                .into_iter()
+                .map(|r| RepoRef { owner: r.owner, name: r.name })
+                .collect();
+            (StatusCode::OK, Json(refs)).into_response()
+        }
+        Err(_) => commit_error(StatusCode::INTERNAL_SERVER_ERROR, "internal"),
+    }
 }
 
 async fn repo_summary(
     State(state): State<AppState>,
     Path((owner, repo)): Path<(String, String)>,
-) -> Result<Json<RepoSummary>, ApiError> {
-    let r = state.store.open(&owner, &repo)?;
-    Ok(Json(r.summary()?))
+) -> Response {
+    match state.db.find_repo(&owner, &repo).await {
+        Ok(Some(_)) => {}
+        Ok(None) => return ApiError(GitError::RepoNotFound).into_response(),
+        Err(_) => return commit_error(StatusCode::INTERNAL_SERVER_ERROR, "internal"),
+    }
+    match state.store.open(&owner, &repo).and_then(|r| r.summary()) {
+        Ok(s) => (StatusCode::OK, Json(s)).into_response(),
+        Err(e) => ApiError(e).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct CreateRepoRequest {
+    name: String,
+    #[serde(default)]
+    visibility: Option<String>,
+}
+
+async fn create_repo(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Json(req): Json<CreateRepoRequest>,
+) -> Response {
+    let visibility = req.visibility.as_deref().unwrap_or("public");
+    let repo = match state.db.create_repo(user.0.id, &req.name, visibility).await {
+        Ok(r) => r,
+        Err(e) => return db_error_response(&e),
+    };
+    if state.store.ensure_repo_path(&user.0.username, &req.name).is_err() {
+        // db row exists but disk init failed; surface as 500 (orphan row is
+        // acceptable for this slice, no filesystem->db reconciliation yet)
+        return commit_error(StatusCode::INTERNAL_SERVER_ERROR, "internal");
+    }
+    (StatusCode::CREATED, Json(json!({ "owner": repo.owner, "name": repo.name }))).into_response()
 }
 
 async fn tree_root(
@@ -197,24 +238,6 @@ mod tests {
         git2::Repository::init_bare(&path).unwrap();
     }
 
-    #[tokio::test]
-    async fn get_repos_returns_seeded_list() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        seed(tmp.path(), "alice", "beta");
-        let state = test_app_state(Store::new(tmp.path()), PushConfig::disabled()).await;
-
-        let res = router(state)
-            .oneshot(Request::builder().uri("/api/repos").body(Body::empty()).unwrap())
-            .await
-            .unwrap();
-
-        assert_eq!(res.status(), StatusCode::OK);
-        let bytes = res.into_body().collect().await.unwrap().to_bytes();
-        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(json[0]["owner"], "alice");
-        assert_eq!(json[0]["name"], "beta");
-    }
-
     fn seed_with_commit(root: &std::path::Path, owner: &str, name: &str) {
         let path = root.join(owner).join(format!("{name}.git"));
         std::fs::create_dir_all(&path).unwrap();
@@ -250,6 +273,8 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         seed_with_commit(tmp.path(), "alice", "beta");
         let state = test_app_state(Store::new(tmp.path()), PushConfig::disabled()).await;
+        let u = state.db.create_user("alice", "a@e.co", "p").await.unwrap();
+        state.db.create_repo(u.id, "beta", "public").await.unwrap();
         let app = || router(state.clone());
 
         let (s, j) = get(app(), "/api/repos/alice/beta").await;
@@ -281,6 +306,72 @@ mod tests {
         assert_eq!(s, StatusCode::NOT_FOUND);
         assert_eq!(j["error"], "repo_not_found");
         assert!(j["message"].as_str().is_some_and(|m| !m.is_empty()));
+    }
+
+    async fn post_json(app: Router, uri: &str, bearer: Option<&str>, body: serde_json::Value) -> (StatusCode, serde_json::Value) {
+        let mut req = Request::builder().method("POST").uri(uri).header("content-type", "application/json");
+        if let Some(t) = bearer {
+            req = req.header("authorization", format!("Bearer {t}"));
+        }
+        let res = app.oneshot(req.body(Body::from(serde_json::to_vec(&body).unwrap())).unwrap()).await.unwrap();
+        let status = res.status();
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        let json = if bytes.is_empty() { serde_json::Value::Null } else { serde_json::from_slice(&bytes).unwrap() };
+        (status, json)
+    }
+
+    #[tokio::test]
+    async fn list_repos_reads_only_db_rows() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        // a bare repo on disk with no DB row must NOT be listed
+        seed(tmp.path(), "ghost", "orphan");
+        let state = test_app_state(Store::new(tmp.path()), PushConfig::disabled()).await;
+        let u = state.db.create_user("alice", "a@e.co", "p").await.unwrap();
+        state.db.create_repo(u.id, "beta", "public").await.unwrap();
+
+        let (s, j) = get(router(state), "/api/repos").await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(j.as_array().unwrap().len(), 1);
+        assert_eq!(j[0]["owner"], "alice");
+        assert_eq!(j[0]["name"], "beta");
+    }
+
+    #[tokio::test]
+    async fn summary_requires_db_row() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        seed_with_commit(tmp.path(), "alice", "beta");
+        let state = test_app_state(Store::new(tmp.path()), PushConfig::disabled()).await;
+        // on disk but no DB row -> 404
+        let (s, _) = get(router(state.clone()), "/api/repos/alice/beta").await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
+        // add the DB row -> 200
+        let u = state.db.create_user("alice", "a@e.co", "p").await.unwrap();
+        state.db.create_repo(u.id, "beta", "public").await.unwrap();
+        let (s, j) = get(router(state), "/api/repos/alice/beta").await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(j["default_branch"], "main");
+    }
+
+    #[tokio::test]
+    async fn create_repo_makes_db_row_and_disk_repo() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = test_app_state(Store::new(tmp.path()), PushConfig::disabled()).await;
+        let u = state.db.create_user("alice", "a@e.co", "p").await.unwrap();
+        let token = state.sessions.create(u.id, 3600).await.unwrap();
+
+        let (s, j) = post_json(router(state.clone()), "/api/repos", Some(&token), serde_json::json!({"name":"beta"})).await;
+        assert_eq!(s, StatusCode::CREATED);
+        assert_eq!(j["owner"], "alice");
+        assert_eq!(j["name"], "beta");
+        assert!(state.db.find_repo("alice", "beta").await.unwrap().is_some());
+        assert!(state.store.open("alice", "beta").is_ok());
+
+        // second create of the same name -> 409
+        let (s, _) = post_json(router(state.clone()), "/api/repos", Some(&token), serde_json::json!({"name":"beta"})).await;
+        assert_eq!(s, StatusCode::CONFLICT);
+        // unauthenticated -> 401
+        let (s, _) = post_json(router(state), "/api/repos", None, serde_json::json!({"name":"x"})).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]
