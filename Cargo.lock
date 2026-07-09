@@ -1216,6 +1216,7 @@ dependencies = [
 name = "gitfee-ssh"
 version = "0.1.0"
 dependencies = [
+ "git2",
  "gitfee-db",
  "gitfee-git",
  "russh",

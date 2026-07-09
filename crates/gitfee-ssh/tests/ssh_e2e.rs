@@ -1,0 +1,289 @@
+//! Real `git`-over-`ssh` integration: drives the actual `git` and `ssh`
+//! binaries against a live `serve_on` instance to exercise auth, ownership,
+//! push-create, and full-duplex streaming end to end.
+
+use gitfee_db::Db;
+use gitfee_git::Store;
+use gitfee_ssh::{SshConfig, SshContext, serve_on};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+/// Seed a bare repo with one commit on `main` containing README.md ("# hi\n").
+fn seed(root: &Path, owner: &str, name: &str) {
+    let path = root.join(owner).join(format!("{name}.git"));
+    std::fs::create_dir_all(&path).unwrap();
+    let repo = git2::Repository::init_bare(&path).unwrap();
+    repo.set_head("refs/heads/main").unwrap();
+    let sig = git2::Signature::new("T", "t@e.com", &git2::Time::new(1_700_000_000, 0)).unwrap();
+    let readme = repo.blob(b"# hi\n").unwrap();
+    let mut tb = repo.treebuilder(None).unwrap();
+    tb.insert("README.md", readme, git2::FileMode::Blob.into())
+        .unwrap();
+    let tree = repo.find_tree(tb.write().unwrap()).unwrap();
+    repo.commit(Some("refs/heads/main"), &sig, &sig, "init", &tree, &[])
+        .unwrap();
+}
+
+/// Generate a throwaway ed25519 keypair at `<dir>/<name>` (private key 0600, as
+/// ssh-keygen writes it). Returns (private key path, public key text).
+fn gen_keypair(dir: &Path, name: &str) -> (PathBuf, String) {
+    let priv_path = dir.join(name);
+    let status = std::process::Command::new("ssh-keygen")
+        .args(["-t", "ed25519", "-N", "", "-C", name, "-f"])
+        .arg(&priv_path)
+        .status()
+        .unwrap();
+    assert!(status.success(), "ssh-keygen failed");
+    let pub_text = std::fs::read_to_string(priv_path.with_extension("pub")).unwrap();
+    (priv_path, pub_text)
+}
+
+/// Build a local non-bare repo with one commit on `main` at `dir`.
+fn local_repo_with_commit(dir: &Path, file: &str, content: &[u8]) {
+    let git = |args: &[&str]| {
+        let mut c = std::process::Command::new("git");
+        c.arg("-C").arg(dir).args(args);
+        c
+    };
+    std::fs::create_dir_all(dir).unwrap();
+    assert!(
+        std::process::Command::new("git")
+            .args(["init", "-b", "main"])
+            .arg(dir)
+            .status()
+            .unwrap()
+            .success()
+    );
+    std::fs::write(dir.join(file), content).unwrap();
+    assert!(git(&["add", "."]).status().unwrap().success());
+    assert!(
+        git(&[
+            "-c",
+            "user.name=T",
+            "-c",
+            "user.email=t@e.com",
+            "commit",
+            "-m",
+            "pushed"
+        ])
+        .status()
+        .unwrap()
+        .success()
+    );
+}
+
+/// `GIT_SSH_COMMAND` that pins the identity, disables host-key checking, and
+/// targets our port without touching the agent or prompting.
+fn ssh_command(priv_key: &Path, port: u16) -> String {
+    format!(
+        "ssh -i {} -o IdentitiesOnly=yes -o StrictHostKeyChecking=no \
+         -o UserKnownHostsFile=/dev/null -o BatchMode=yes -p {}",
+        priv_key.display(),
+        port
+    )
+}
+
+async fn git(
+    dir: Option<&Path>,
+    priv_key: &Path,
+    port: u16,
+    args: &[&str],
+) -> std::process::Output {
+    let mut c = tokio::process::Command::new("git");
+    if let Some(d) = dir {
+        c.arg("-C").arg(d);
+    }
+    c.args(args)
+        .env("GIT_SSH_COMMAND", ssh_command(priv_key, port))
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .await
+        .unwrap()
+}
+
+struct Fixture {
+    port: u16,
+    root: PathBuf,
+    db: Arc<Db>,
+    _tmp: tempfile::TempDir,
+}
+
+/// Stand up a server on 127.0.0.1:0 with alice owning a seeded `alice/site`.
+/// Returns the fixture; keys are added by the caller.
+async fn serve_fixture() -> Fixture {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let root = tmp.path().join("repos");
+    std::fs::create_dir_all(&root).unwrap();
+
+    let db = Arc::new(Db::connect("sqlite::memory:").await.unwrap());
+    let store = Arc::new(Store::new(&root));
+
+    let alice = db.create_user("alice", "a@e.co", "p").await.unwrap();
+    db.create_repo(alice.id, "site", "public").await.unwrap();
+    seed(&root, "alice", "site");
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    let port = addr.port();
+
+    let config = SshConfig {
+        addr: String::new(),
+        host_key_path: tmp.path().join("host_ed25519"),
+        push_create: true,
+    };
+    let ctx = SshContext {
+        db: db.clone(),
+        store,
+    };
+    tokio::spawn(async move {
+        let _ = serve_on(listener, config, ctx).await;
+    });
+
+    Fixture {
+        port,
+        root,
+        db,
+        _tmp: tmp,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ssh_git_end_to_end() {
+    let fx = serve_fixture().await;
+    let keys = tempfile::TempDir::new().unwrap();
+    let work = tempfile::TempDir::new().unwrap();
+
+    // alice's key is registered; bob's is registered under bob; a third key is
+    // generated but never registered.
+    let (alice_key, alice_pub) = gen_keypair(keys.path(), "alice");
+    let (bob_key, bob_pub) = gen_keypair(keys.path(), "bob");
+    let (stranger_key, _stranger_pub) = gen_keypair(keys.path(), "stranger");
+
+    let alice = fx.db.find_user_by_name("alice").await.unwrap().unwrap();
+    fx.db.add_key(alice.id, "laptop", &alice_pub).await.unwrap();
+    let bob = fx.db.create_user("bob", "b@e.co", "p").await.unwrap();
+    fx.db.add_key(bob.id, "laptop", &bob_pub).await.unwrap();
+
+    let url = |path: &str| format!("ssh://git@127.0.0.1:{}{}", fx.port, path);
+
+    // 1) clone with the registered key succeeds and README matches.
+    let clone_dir = work.path().join("clone");
+    let out = git(
+        None,
+        &alice_key,
+        fx.port,
+        &[
+            "clone",
+            &url("/alice/site.git"),
+            clone_dir.to_str().unwrap(),
+        ],
+    )
+    .await;
+    assert!(
+        out.status.success(),
+        "clone failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let readme = std::fs::read_to_string(clone_dir.join("README.md")).unwrap();
+    assert_eq!(readme, "# hi\n");
+
+    // 2) owner push lands a new ref on main.
+    std::fs::write(clone_dir.join("more.txt"), b"more\n").unwrap();
+    for args in [
+        &["-c", "user.name=A", "config", "user.email", "a@e.co"] as &[&str],
+        &["add", "."],
+        &[
+            "-c",
+            "user.name=A",
+            "-c",
+            "user.email=a@e.co",
+            "commit",
+            "-m",
+            "owner change",
+        ],
+    ] {
+        assert!(
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(&clone_dir)
+                .args(args)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let out = git(
+        Some(&clone_dir),
+        &alice_key,
+        fx.port,
+        &["push", "origin", "main"],
+    )
+    .await;
+    assert!(
+        out.status.success(),
+        "owner push failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let bare = fx.root.join("alice").join("site.git");
+    let repo = git2::Repository::open_bare(&bare).unwrap();
+    let summary = repo
+        .find_reference("refs/heads/main")
+        .unwrap()
+        .peel_to_commit()
+        .unwrap();
+    assert_eq!(summary.summary().unwrap(), "owner change");
+
+    // 3) a non-owner (bob) pushing to alice/site is rejected.
+    let bob_work = work.path().join("bob_work");
+    local_repo_with_commit(&bob_work, "b.txt", b"b\n");
+    let out = git(
+        Some(&bob_work),
+        &bob_key,
+        fx.port,
+        &["push", &url("/alice/site.git"), "main"],
+    )
+    .await;
+    assert!(
+        !out.status.success(),
+        "non-owner push should have been rejected"
+    );
+
+    // 4) push-to-create under alice's own namespace works.
+    let new_work = work.path().join("new_work");
+    local_repo_with_commit(&new_work, "n.txt", b"n\n");
+    let out = git(
+        Some(&new_work),
+        &alice_key,
+        fx.port,
+        &["push", &url("/alice/new.git"), "main"],
+    )
+    .await;
+    assert!(
+        out.status.success(),
+        "push-create failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        fx.db.find_repo("alice", "new").await.unwrap().is_some(),
+        "push-create did not create the repo row"
+    );
+    let created = fx.root.join("alice").join("new.git");
+    let repo = git2::Repository::open_bare(&created).unwrap();
+    assert!(repo.find_reference("refs/heads/main").is_ok());
+
+    // 5) an unregistered key cannot clone (auth fails).
+    let deny_dir = work.path().join("deny");
+    let out = git(
+        None,
+        &stranger_key,
+        fx.port,
+        &["clone", &url("/alice/site.git"), deny_dir.to_str().unwrap()],
+    )
+    .await;
+    assert!(
+        !out.status.success(),
+        "clone with an unregistered key should have failed"
+    );
+    assert!(!deny_dir.join("README.md").exists());
+}

@@ -1,0 +1,222 @@
+use crate::handler::Backend;
+use gitfee_db::{Db, DbError};
+use gitfee_git::Store;
+use russh::Channel;
+use russh::server::Msg;
+use std::path::PathBuf;
+use std::process::Stdio;
+use tokio::io::{AsyncWriteExt, copy};
+use tokio::process::Command;
+
+pub enum Service {
+    /// git-upload-pack (clone/fetch)
+    Upload,
+    /// git-receive-pack (push)
+    Receive,
+}
+
+/// Parse `git-upload-pack '<path>'` / `git-receive-pack '<path>'` (also the
+/// space form `git upload-pack ...`). Returns (service, owner, name) or None.
+pub fn parse_command(cmd: &str) -> Option<(Service, String, String)> {
+    let cmd = cmd.trim();
+    let (svc, rest) = if let Some(r) = cmd.strip_prefix("git-upload-pack ") {
+        (Service::Upload, r)
+    } else if let Some(r) = cmd.strip_prefix("git-receive-pack ") {
+        (Service::Receive, r)
+    } else if let Some(r) = cmd.strip_prefix("git upload-pack ") {
+        (Service::Upload, r)
+    } else if let Some(r) = cmd.strip_prefix("git receive-pack ") {
+        (Service::Receive, r)
+    } else {
+        return None;
+    };
+    let path = rest.trim().trim_matches('\'').trim_matches('"');
+    let path = path.trim_start_matches('/');
+    let path = path.strip_suffix(".git").unwrap_or(path);
+    let (owner, name) = path.split_once('/')?;
+    if owner.is_empty() || name.is_empty() {
+        return None;
+    }
+    Some((svc, owner.to_string(), name.to_string()))
+}
+
+/// Authorize the service for `user_id` and return the on-disk repo path.
+/// Mirrors the HTTP `authorize_push` ownership rules: reads are public to any
+/// authenticated user; receives require repo ownership, with push-create making
+/// a repo in the user's own namespace.
+pub async fn authorize(
+    db: &Db,
+    store: &Store,
+    push_create: bool,
+    svc: &Service,
+    owner: &str,
+    name: &str,
+    user_id: i64,
+) -> Result<PathBuf, String> {
+    match svc {
+        Service::Upload => store
+            .repo_path(owner, name)
+            .map_err(|_| "repository not found".to_string()),
+        Service::Receive => {
+            let user = db
+                .find_user(user_id)
+                .await
+                .map_err(|_| "internal error".to_string())?
+                .ok_or_else(|| "internal error".to_string())?;
+            match db
+                .find_repo(owner, name)
+                .await
+                .map_err(|_| "internal error".to_string())?
+            {
+                Some(repo) => {
+                    if repo.owner_id != user.id {
+                        return Err("you do not own this repository".to_string());
+                    }
+                    store
+                        .repo_path(&repo.owner, &repo.name)
+                        .map_err(|_| "repository not found".to_string())
+                }
+                None => {
+                    if !push_create {
+                        return Err("repository not found".to_string());
+                    }
+                    if !owner.eq_ignore_ascii_case(&user.username) {
+                        return Err("cannot create a repository in another namespace".to_string());
+                    }
+                    let repo = match db.create_repo(user.id, name, "public").await {
+                        Ok(r) => r,
+                        Err(DbError::InvalidName) => {
+                            return Err("invalid repository name".to_string());
+                        }
+                        Err(DbError::Conflict) => {
+                            // created concurrently between the find and the insert; re-resolve
+                            match db.find_repo(owner, name).await {
+                                Ok(Some(r)) if r.owner_id == user.id => {
+                                    return store
+                                        .repo_path(&r.owner, &r.name)
+                                        .map_err(|_| "repository not found".to_string());
+                                }
+                                _ => return Err("you do not own this repository".to_string()),
+                            }
+                        }
+                        Err(_) => return Err("could not create repository".to_string()),
+                    };
+                    match store.ensure_repo_path(&repo.owner, &repo.name) {
+                        Ok(p) => Ok(p),
+                        Err(_) => {
+                            let _ = db.delete_repo(repo.id).await;
+                            Err("could not initialize repository".to_string())
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn git_program(svc: &Service) -> &'static str {
+    match svc {
+        Service::Upload => "git-upload-pack",
+        Service::Receive => "git-receive-pack",
+    }
+}
+
+/// Parse and authorize the command, then run the git subprocess piped
+/// full-duplex over the SSH channel: client bytes feed the child's stdin, the
+/// child's stdout goes to the channel and its stderr to the extended (stderr)
+/// stream. On completion the child's exit code is reported and the channel is
+/// closed.
+pub async fn run(mut channel: Channel<Msg>, cmd: &str, backend: Backend, user_id: i64) {
+    let Some((svc, owner, name)) = parse_command(cmd) else {
+        fail(&channel, "unsupported command\n").await;
+        return;
+    };
+    let path = match authorize(
+        &backend.db,
+        &backend.store,
+        backend.push_create,
+        &svc,
+        &owner,
+        &name,
+        user_id,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(msg) => {
+            fail(&channel, &format!("{msg}\n")).await;
+            return;
+        }
+    };
+
+    let mut child = match Command::new(git_program(&svc))
+        .arg(&path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(_) => {
+            fail(&channel, "failed to start git\n").await;
+            return;
+        }
+    };
+
+    let mut child_stdin = child.stdin.take().expect("stdin piped");
+    let mut child_stdout = child.stdout.take().expect("stdout piped");
+    let mut child_stderr = child.stderr.take().expect("stderr piped");
+
+    // The reader borrows the channel mutably (and holds that borrow until it is
+    // dropped), so confine the streaming to a scope that ends before the exit
+    // sequence, which needs the channel again. The writers own channel handles
+    // ('static), so create them first, while the channel is still free.
+    //
+    // git frames its own pack protocol: the subprocess stops reading stdin once
+    // the negotiation/pack is complete and exits without the client ever closing
+    // its write half. Completion is therefore driven by the child exiting and
+    // its output draining; the stdin pump is cancelled at that point rather than
+    // awaited, since awaiting it would hang until the client closed the channel.
+    let code = {
+        let mut ch_stdout = channel.make_writer();
+        let mut ch_stderr = channel.make_writer_ext(Some(1));
+        let mut ch_reader = channel.make_reader();
+
+        let to_child = async {
+            let _ = copy(&mut ch_reader, &mut child_stdin).await;
+            let _ = child_stdin.shutdown().await;
+            // Park so an idle client never resolves the select; only the child
+            // finishing ends the exchange.
+            std::future::pending::<()>().await;
+        };
+        let child_done = async {
+            let to_client = async {
+                let _ = copy(&mut child_stdout, &mut ch_stdout).await;
+            };
+            let err_to_client = async {
+                let _ = copy(&mut child_stderr, &mut ch_stderr).await;
+            };
+            tokio::join!(to_client, err_to_client);
+            child.wait().await.ok().and_then(|s| s.code()).unwrap_or(0) as u32
+        };
+
+        tokio::select! {
+            code = child_done => code,
+            _ = to_child => unreachable!("stdin pump never resolves"),
+        }
+    };
+    let _ = channel.exit_status(code).await;
+    let _ = channel.eof().await;
+    let _ = channel.close().await;
+}
+
+/// Report an error on the channel's stderr stream, then close it with a
+/// non-zero exit status.
+async fn fail(channel: &Channel<Msg>, msg: &str) {
+    let mut stderr = channel.make_writer_ext(Some(1));
+    let _ = stderr.write_all(msg.as_bytes()).await;
+    let _ = stderr.shutdown().await;
+    let _ = channel.exit_status(1).await;
+    let _ = channel.eof().await;
+    let _ = channel.close().await;
+}

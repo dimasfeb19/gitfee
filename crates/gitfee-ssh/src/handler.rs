@@ -9,10 +9,7 @@ use std::sync::Arc;
 #[derive(Clone)]
 pub struct Backend {
     pub db: Arc<Db>,
-    // populated on channel open, consumed by exec dispatch
-    #[allow(dead_code)]
     pub store: Arc<Store>,
-    #[allow(dead_code)]
     pub push_create: bool,
 }
 
@@ -63,12 +60,24 @@ impl Handler for SshSession {
 
     async fn exec_request(
         &mut self,
-        channel: ChannelId,
-        _data: &[u8],
+        channel_id: ChannelId,
+        data: &[u8],
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        // exec streaming is not implemented yet; fail the channel.
-        session.channel_failure(channel)?;
+        let Some(channel) = self.channels.remove(&channel_id) else {
+            session.channel_failure(channel_id)?;
+            return Ok(());
+        };
+        let Some(uid) = self.user_id else {
+            session.channel_failure(channel_id)?;
+            return Ok(());
+        };
+        let cmd = String::from_utf8_lossy(data).to_string();
+        let backend = self.backend.clone();
+        session.channel_success(channel_id)?;
+        tokio::spawn(async move {
+            crate::git_exec::run(channel, &cmd, backend, uid).await;
+        });
         Ok(())
     }
 }

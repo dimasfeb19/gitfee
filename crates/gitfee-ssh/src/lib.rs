@@ -1,3 +1,4 @@
+mod git_exec;
 mod handler;
 mod host_key;
 
@@ -32,7 +33,7 @@ impl Server for GitfeeServer {
     }
 }
 
-pub async fn serve(config: SshConfig, ctx: SshContext) -> std::io::Result<()> {
+fn build(config: &SshConfig, ctx: SshContext) -> std::io::Result<(Arc<Config>, GitfeeServer)> {
     let host_key = host_key::load_or_generate(&config.host_key_path)?;
     let ssh_config = Arc::new(Config {
         keys: vec![host_key],
@@ -44,8 +45,23 @@ pub async fn serve(config: SshConfig, ctx: SshContext) -> std::io::Result<()> {
         store: ctx.store,
         push_create: config.push_create,
     };
-    let mut server = GitfeeServer { backend };
+    Ok((ssh_config, GitfeeServer { backend }))
+}
+
+pub async fn serve(config: SshConfig, ctx: SshContext) -> std::io::Result<()> {
+    let (ssh_config, mut server) = build(&config, ctx)?;
     server
         .run_on_address(ssh_config, config.addr.as_str())
         .await
+}
+
+/// Serve on an already-bound listener. Lets a caller bind (e.g. to port 0) and
+/// learn the address before the server starts accepting.
+pub async fn serve_on(
+    listener: tokio::net::TcpListener,
+    config: SshConfig,
+    ctx: SshContext,
+) -> std::io::Result<()> {
+    let (ssh_config, mut server) = build(&config, ctx)?;
+    server.run_on_socket(ssh_config, &listener).await
 }

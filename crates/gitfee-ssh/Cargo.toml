@@ -13,3 +13,4 @@ gitfee-git = { path = "../gitfee-git" }
 
 [dev-dependencies]
 tempfile = "3"
+git2 = "0.20"
