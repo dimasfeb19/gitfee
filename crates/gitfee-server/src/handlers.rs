@@ -6,7 +6,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router, routing::{get, put}};
-use gitfee_db::{Access, Db, SessionStore, access_level};
+use gitfee_db::{Access, Db, SessionStore};
 use gitfee_git::{BlobContent, CommitDetail, CommitInfo, GitError, RepoRef, Store, TreeEntry};
 use serde::Deserialize;
 use serde_json::json;
@@ -64,9 +64,18 @@ async fn list_repos(State(state): State<AppState>, OptionalUser(viewer): Optiona
     }
 }
 
-async fn repo_summary(State(state): State<AppState>, ReadableRepo(repo): ReadableRepo) -> Response {
+async fn repo_summary(State(state): State<AppState>, ReadableRepo { repo, access }: ReadableRepo) -> Response {
     match state.store.open(&repo.owner, &repo.name).and_then(|r| r.summary()) {
-        Ok(s) => (StatusCode::OK, Json(s)).into_response(),
+        Ok(s) => {
+            let mut body = match serde_json::to_value(s) {
+                Ok(v) => v,
+                Err(_) => return commit_error(StatusCode::INTERNAL_SERVER_ERROR, "internal"),
+            };
+            if let Some(obj) = body.as_object_mut() {
+                obj.insert("viewer_access".into(), json!(access.as_role_str()));
+            }
+            (StatusCode::OK, Json(body)).into_response()
+        }
         Err(e) => ApiError(e).into_response(),
     }
 }
@@ -98,7 +107,7 @@ async fn create_repo(
 
 async fn tree_root(
     State(state): State<AppState>,
-    ReadableRepo(repo): ReadableRepo,
+    ReadableRepo { repo, .. }: ReadableRepo,
     Path((_, _, r#ref)): Path<(String, String, String)>,
 ) -> Result<Json<Vec<TreeEntry>>, ApiError> {
     let r = state.store.open(&repo.owner, &repo.name)?;
@@ -107,7 +116,7 @@ async fn tree_root(
 
 async fn tree_path(
     State(state): State<AppState>,
-    ReadableRepo(repo): ReadableRepo,
+    ReadableRepo { repo, .. }: ReadableRepo,
     Path((_, _, r#ref, path)): Path<(String, String, String, String)>,
 ) -> Result<Json<Vec<TreeEntry>>, ApiError> {
     let r = state.store.open(&repo.owner, &repo.name)?;
@@ -116,7 +125,7 @@ async fn tree_path(
 
 async fn blob(
     State(state): State<AppState>,
-    ReadableRepo(repo): ReadableRepo,
+    ReadableRepo { repo, .. }: ReadableRepo,
     Path((_, _, r#ref, path)): Path<(String, String, String, String)>,
 ) -> Result<Json<BlobContent>, ApiError> {
     let r = state.store.open(&repo.owner, &repo.name)?;
@@ -125,7 +134,7 @@ async fn blob(
 
 async fn commits(
     State(state): State<AppState>,
-    ReadableRepo(repo): ReadableRepo,
+    ReadableRepo { repo, .. }: ReadableRepo,
     Path((_, _, r#ref)): Path<(String, String, String)>,
     Query(p): Query<Pagination>,
 ) -> Result<Json<Vec<CommitInfo>>, ApiError> {
@@ -136,7 +145,7 @@ async fn commits(
 
 async fn commit_detail(
     State(state): State<AppState>,
-    ReadableRepo(repo): ReadableRepo,
+    ReadableRepo { repo, .. }: ReadableRepo,
     Path((_, _, sha)): Path<(String, String, String)>,
 ) -> Result<Json<CommitDetail>, ApiError> {
     let r = state.store.open(&repo.owner, &repo.name)?;
@@ -163,12 +172,11 @@ async fn put_contents(
     user: AuthUser,
     Json(req): Json<CommitFileRequest>,
 ) -> Response {
-    let repo_row = match state.db.find_repo(&owner, &repo).await {
-        Ok(Some(r)) => r,
+    let (repo_row, access) = match state.db.find_repo_visible_to(&owner, &repo, Some(user.0.id)).await {
+        Ok(Some(pair)) => pair,
         Ok(None) => return commit_error(StatusCode::NOT_FOUND, "repo_not_found"),
         Err(_) => return commit_error(StatusCode::INTERNAL_SERVER_ERROR, "internal"),
     };
-    let access = access_level(&repo_row, Some(user.0.id), None);
     if access < Access::Read {
         return commit_error(StatusCode::NOT_FOUND, "repo_not_found");
     }
@@ -288,6 +296,27 @@ mod tests {
     async fn get(app: Router, uri: &str) -> (StatusCode, serde_json::Value) {
         let res = app
             .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = res.status();
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        let json = if bytes.is_empty() {
+            serde_json::Value::Null
+        } else {
+            serde_json::from_slice(&bytes).unwrap()
+        };
+        (status, json)
+    }
+
+    async fn get_json_as(app: Router, uri: &str, bearer: &str) -> (StatusCode, serde_json::Value) {
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .uri(uri)
+                    .header("authorization", format!("Bearer {bearer}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         let status = res.status();
@@ -598,6 +627,121 @@ mod tests {
             put_json(router(state), "/api/repos/alice/beta/contents/main/new.txt", Some(&token), dup).await,
             StatusCode::CONFLICT
         );
+    }
+
+    #[tokio::test]
+    async fn write_collaborator_may_commit_to_a_private_repo() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = test_app_state(Store::new(tmp.path()), PushConfig::disabled()).await;
+        seed_repo(&state, tmp.path(), "alice", "secret", "private").await;
+        let bob = state.db.create_user("bob", "b@e.co", "p").await.unwrap();
+        let bob_session = state.sessions.create(bob.id, 3600).await.unwrap();
+
+        let (repo, _) = state
+            .db
+            .find_repo_visible_to("alice", "secret", None)
+            .await
+            .unwrap()
+            .unwrap();
+        state
+            .db
+            .upsert_collaborator(&repo, bob.id, Access::Write)
+            .await
+            .unwrap();
+
+        let status = put_json(
+            router(state.clone()),
+            "/api/repos/alice/secret/contents/main/new.txt",
+            Some(&bob_session),
+            serde_json::json!({ "content": "hi\n", "message": "add" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+    }
+
+    #[tokio::test]
+    async fn read_collaborator_may_not_commit() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = test_app_state(Store::new(tmp.path()), PushConfig::disabled()).await;
+        seed_repo(&state, tmp.path(), "alice", "secret", "private").await;
+        let bob = state.db.create_user("bob", "b@e.co", "p").await.unwrap();
+        let bob_session = state.sessions.create(bob.id, 3600).await.unwrap();
+
+        let (repo, _) = state
+            .db
+            .find_repo_visible_to("alice", "secret", None)
+            .await
+            .unwrap()
+            .unwrap();
+        state
+            .db
+            .upsert_collaborator(&repo, bob.id, Access::Read)
+            .await
+            .unwrap();
+
+        let status = put_json(
+            router(state.clone()),
+            "/api/repos/alice/secret/contents/main/new.txt",
+            Some(&bob_session),
+            serde_json::json!({ "content": "hi\n", "message": "add" }),
+        )
+        .await;
+        // Bob can see the repo, so its existence is not a secret from him.
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn read_collaborator_may_read_a_private_repo() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = test_app_state(Store::new(tmp.path()), PushConfig::disabled()).await;
+        seed_repo(&state, tmp.path(), "alice", "secret", "private").await;
+        let bob = state.db.create_user("bob", "b@e.co", "p").await.unwrap();
+        let bob_session = state.sessions.create(bob.id, 3600).await.unwrap();
+
+        let uri = "/api/repos/alice/secret";
+        assert_eq!(
+            get_as(router(state.clone()), uri, Some(&bob_session)).await,
+            StatusCode::NOT_FOUND
+        );
+
+        let (repo, _) = state
+            .db
+            .find_repo_visible_to("alice", "secret", None)
+            .await
+            .unwrap()
+            .unwrap();
+        state
+            .db
+            .upsert_collaborator(&repo, bob.id, Access::Read)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            get_as(router(state.clone()), uri, Some(&bob_session)).await,
+            StatusCode::OK
+        );
+    }
+
+    #[tokio::test]
+    async fn summary_reports_the_viewers_access() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = test_app_state(Store::new(tmp.path()), PushConfig::disabled()).await;
+        seed_repo(&state, tmp.path(), "alice", "open", "public").await;
+        let alice = state.db.find_user_by_name("alice").await.unwrap().unwrap();
+        let owner_session = state.sessions.create(alice.id, 3600).await.unwrap();
+        let bob = state.db.create_user("bob", "b@e.co", "p").await.unwrap();
+        let bob_session = state.sessions.create(bob.id, 3600).await.unwrap();
+
+        // `ReadableRepo` only exists at `>= Read`, so `viewer_access` is never
+        // null on a served summary.
+        let (_, body) = get(router(state.clone()), "/api/repos/alice/open").await;
+        assert_eq!(body["viewer_access"], serde_json::json!("read"));
+
+        let (_, body) = get_json_as(router(state.clone()), "/api/repos/alice/open", &bob_session).await;
+        assert_eq!(body["viewer_access"], serde_json::json!("read"));
+
+        let (_, body) = get_json_as(router(state.clone()), "/api/repos/alice/open", &owner_session).await;
+        assert_eq!(body["viewer_access"], serde_json::json!("admin"));
     }
 
     #[tokio::test]

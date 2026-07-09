@@ -6,7 +6,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use gitfee_db::{Access, access_level};
+use gitfee_db::Access;
 use gitfee_git::GitError;
 use serde::Deserialize;
 use std::process::Stdio;
@@ -126,13 +126,13 @@ async fn authorize_read(
     headers: &HeaderMap,
 ) -> Result<std::path::PathBuf, Response> {
     let viewer = basic_viewer(state, headers).await?;
-    let repo = state
+    let found = state
         .db
-        .find_repo(owner, name)
+        .find_repo_visible_to(owner, name, viewer.as_ref().map(|u| u.id))
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
-    match repo {
-        Some(r) if access_level(&r, viewer.as_ref().map(|u| u.id), None) >= Access::Read => {
+    match found {
+        Some((r, access)) if access >= Access::Read => {
             state.store.repo_path(&r.owner, &r.name).map_err(map_path_err)
         }
         _ if viewer.is_none() => Err(unauthorized()),
@@ -154,9 +154,8 @@ async fn authorize_push(
     let Some(user) = basic_viewer(state, headers).await? else {
         return Err(unauthorized());
     };
-    match state.db.find_repo(owner, name).await {
-        Ok(Some(repo)) => {
-            let access = access_level(&repo, Some(user.id), None);
+    match state.db.find_repo_visible_to(owner, name, Some(user.id)).await {
+        Ok(Some((repo, access))) => {
             if access < Access::Read {
                 return Err(StatusCode::NOT_FOUND.into_response());
             }
