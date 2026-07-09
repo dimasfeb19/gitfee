@@ -18,9 +18,7 @@ export GITFEE_REPOS_ROOT := "./data/repos"
 export GITFEE_API_URL := "http://" + HOST + ":" + API_PORT
 export GITFEE_CLONE_BASE_URL := "http://" + HOST + ":" + API_PORT
 export PORT := WEB_PORT # Next.js dev/start binds this
-export GITFEE_PUSH_USER := "dev"
-export GITFEE_PUSH_TOKEN := "dev" # local-only dev push credential (git smart-HTTP)
-export GITFEE_PUSH_CREATE := "false" # repos are created only through the authenticated API
+export GITFEE_PUSH_CREATE := "true" # git push to a new <owner>/<repo> creates it (owned by the token user)
 export GITFEE_DATABASE_URL := "sqlite://./data/gitfee.db?mode=rwc"
 export GITFEE_SESSION_BACKEND := "sql" # sql | redis
 export GITFEE_REDIS_URL := "redis://" + HOST + ":6399"
