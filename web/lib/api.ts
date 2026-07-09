@@ -52,13 +52,15 @@ export type CommitFileResult =
   | { ok: true; status: number; sha: string; path: string }
   | { ok: false; status: number; error: string };
 
-export async function commitFile(input: CommitFileInput): Promise<CommitFileResult> {
+export async function commitFile(
+  input: CommitFileInput,
+  token: string,
+): Promise<CommitFileResult> {
   const url = `${BASE}/api/repos/${enc(input.owner)}/${enc(input.repo)}/contents/${enc(input.ref)}/${encPath(input.path)}`;
-  const cred = `${process.env.GITFEE_PUSH_USER ?? ""}:${process.env.GITFEE_PUSH_TOKEN ?? ""}`;
-  const auth = Buffer.from(cred).toString("base64");
   const res = await fetch(url, {
     method: "PUT",
-    headers: { "content-type": "application/json", authorization: `Basic ${auth}` },
+    headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
+    cache: "no-store",
     body: JSON.stringify({
       message: input.message,
       content: input.content,
@@ -66,9 +68,87 @@ export async function commitFile(input: CommitFileInput): Promise<CommitFileResu
       from_path: input.fromPath ?? null,
     }),
   });
-  const data = (await res.json().catch(() => ({}))) as { sha?: string; path?: string; error?: string };
+  const data = (await res.json().catch(() => ({}))) as {
+    sha?: string;
+    path?: string;
+    error?: string;
+  };
   if (res.ok) return { ok: true, status: res.status, sha: data.sha ?? "", path: data.path ?? input.path };
   return { ok: false, status: res.status, error: data.error ?? "commit_failed" };
+}
+
+export type SessionUser = { id: number; username: string; email: string };
+
+export type AuthResult =
+  | { ok: true; status: number; token: string; user: SessionUser }
+  | { ok: false; status: number; error: string };
+
+async function authPost(path: string, body: unknown): Promise<AuthResult> {
+  const res = await fetch(`${BASE}${path}`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+    cache: "no-store",
+  });
+  const data = (await res.json().catch(() => ({}))) as {
+    token?: string;
+    user?: SessionUser;
+    error?: string;
+  };
+  if (res.ok && data.token && data.user) {
+    return { ok: true, status: res.status, token: data.token, user: data.user };
+  }
+  return { ok: false, status: res.status, error: data.error ?? "auth_failed" };
+}
+
+export const authRegister = (username: string, email: string, password: string) =>
+  authPost("/auth/register", { username, email, password });
+
+export const authLogin = (username: string, password: string) =>
+  authPost("/auth/login", { username, password });
+
+export async function authLogout(token: string): Promise<void> {
+  await fetch(`${BASE}/auth/logout`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${token}` },
+    cache: "no-store",
+  }).catch(() => {});
+}
+
+export async function authMe(token: string): Promise<SessionUser | null> {
+  const res = await fetch(`${BASE}/auth/me`, {
+    headers: { authorization: `Bearer ${token}` },
+    cache: "no-store",
+  });
+  if (!res.ok) return null;
+  const data = (await res.json().catch(() => ({}))) as { user?: SessionUser };
+  return data.user ?? null;
+}
+
+export type CreateRepoResult =
+  | { ok: true; status: number; owner: string; name: string }
+  | { ok: false; status: number; error: string };
+
+export async function createRepo(
+  token: string,
+  name: string,
+  visibility?: string,
+): Promise<CreateRepoResult> {
+  const res = await fetch(`${BASE}/api/repos`, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
+    body: JSON.stringify({ name, visibility: visibility ?? null }),
+    cache: "no-store",
+  });
+  const data = (await res.json().catch(() => ({}))) as {
+    owner?: string;
+    name?: string;
+    error?: string;
+  };
+  if (res.ok && data.owner && data.name) {
+    return { ok: true, status: res.status, owner: data.owner, name: data.name };
+  }
+  return { ok: false, status: res.status, error: data.error ?? "create_failed" };
 }
 
 export const getRepos = () => apiGet<RepoRef[]>(`/api/repos`);
