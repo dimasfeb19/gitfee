@@ -780,8 +780,14 @@ mod tests {
         let private = receive_info_refs(app.clone(), "/alice/secret", &auth).await;
         let missing = receive_info_refs(app, "/alice/ghost", &auth).await;
 
-        assert_eq!(private.status(), StatusCode::NOT_FOUND);
-        assert_eq!(private.status(), missing.status());
+        let private_status = private.status();
+        let missing_status = missing.status();
+        let private_body = private.into_body().collect().await.unwrap().to_bytes();
+        let missing_body = missing.into_body().collect().await.unwrap().to_bytes();
+
+        assert_eq!(private_status, StatusCode::NOT_FOUND);
+        assert_eq!(private_status, missing_status);
+        assert_eq!(private_body, missing_body);
     }
 
     #[tokio::test]
