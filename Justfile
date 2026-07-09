@@ -21,7 +21,7 @@ export PORT := WEB_PORT # Next.js dev/start binds this
 export GITFEE_PUSH_USER := "dev"
 export GITFEE_PUSH_TOKEN := "dev" # local-only dev push credential (git smart-HTTP)
 export GITFEE_PUSH_CREATE := "false" # repos are created only through the authenticated API
-export GITFEE_DATABASE_URL := "sqlite://./data/gitfee.db"
+export GITFEE_DATABASE_URL := "sqlite://./data/gitfee.db?mode=rwc"
 export GITFEE_SESSION_BACKEND := "sql" # sql | redis
 export GITFEE_REDIS_URL := "redis://" + HOST + ":6399"
 export GITFEE_SESSION_TTL_SECS := "604800" # 7 days; also the web session-cookie max-age
