@@ -81,6 +81,25 @@ impl Db {
             .collect())
     }
 
+    pub async fn list_repos_visible_to(
+        &self,
+        viewer: Option<i64>,
+    ) -> Result<Vec<RepoRef>, DbError> {
+        let rows = sqlx::query_as::<_, (String, String)>(&rebind(
+            "SELECT u.username, r.name FROM repos r JOIN users u ON u.id = r.owner_id \
+             WHERE r.visibility = 'public' OR r.owner_id = ? \
+             ORDER BY u.username, r.name",
+            self.kind,
+        ))
+        .bind(viewer.unwrap_or(-1))
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(owner, name)| RepoRef { owner, name })
+            .collect())
+    }
+
     pub async fn find_repo(&self, owner: &str, name: &str) -> Result<Option<Repo>, DbError> {
         let owner = owner.to_ascii_lowercase();
         let name = name.to_ascii_lowercase();
@@ -175,6 +194,26 @@ mod tests {
     // Proves the ? -> $N rebind (db::rebind) actually works against a real
     // postgres server, where sqlx's Any driver does not rewrite placeholders
     // itself. Runs only when GITFEE_TEST_DATABASE_URL is set, else skips.
+    #[tokio::test]
+    async fn listing_hides_other_peoples_private_repos() {
+        let db = mem_db().await;
+        let alice = db.create_user("alice", "a@e.co", "p").await.unwrap();
+        let bob = db.create_user("bob", "b@e.co", "p").await.unwrap();
+        db.create_repo(alice.id, "open", "public").await.unwrap();
+        db.create_repo(alice.id, "secret", "private").await.unwrap();
+
+        let anon = db.list_repos_visible_to(None).await.unwrap();
+        assert_eq!(anon.len(), 1);
+        assert_eq!(anon[0].name, "open");
+
+        let as_bob = db.list_repos_visible_to(Some(bob.id)).await.unwrap();
+        assert_eq!(as_bob.len(), 1);
+        assert_eq!(as_bob[0].name, "open");
+
+        let as_alice = db.list_repos_visible_to(Some(alice.id)).await.unwrap();
+        assert_eq!(as_alice.len(), 2);
+    }
+
     #[tokio::test]
     async fn postgres_roundtrip_when_available() {
         let Ok(url) = std::env::var("GITFEE_TEST_DATABASE_URL") else {
