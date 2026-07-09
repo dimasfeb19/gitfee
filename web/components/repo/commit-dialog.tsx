@@ -52,7 +52,14 @@ export function CommitDialog({
         router.push(`/${owner}/${repo}/blob/${encodeURIComponent(refName)}/${dest}`);
         return;
       }
-      if (res.status === 409) {
+      if (res.status === 401) {
+        const next = encodeURIComponent(window.location.pathname);
+        router.push(`/login?next=${next}`);
+        return;
+      }
+      if (res.status === 403) {
+        setError("You do not have write access to this repository.");
+      } else if (res.status === 409) {
         setError(
           mode === "new"
             ? "A file already exists at that path."
