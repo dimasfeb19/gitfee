@@ -18,11 +18,20 @@ pub fn load_or_generate(path: &Path) -> std::io::Result<PrivateKey> {
     let openssh = key
         .to_openssh(LineEnding::LF)
         .map_err(std::io::Error::other)?;
-    std::fs::write(path, openssh.as_bytes())?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)?;
+        f.write_all(openssh.as_bytes())?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, openssh.as_bytes())?;
     }
     Ok(key)
 }

@@ -9,7 +9,7 @@ use std::sync::Arc;
 #[derive(Clone)]
 pub struct Backend {
     pub db: Arc<Db>,
-    // consumed by the exec dispatch in the next task
+    // populated on channel open, consumed by exec dispatch
     #[allow(dead_code)]
     pub store: Arc<Store>,
     #[allow(dead_code)]
@@ -67,7 +67,7 @@ impl Handler for SshSession {
         _data: &[u8],
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        // Task 4 implements the real dispatch. Stub: fail the exec.
+        // exec streaming is not implemented yet; fail the channel.
         session.channel_failure(channel)?;
         Ok(())
     }
@@ -77,7 +77,7 @@ impl Handler for SshSession {
 mod tests {
     use super::*;
 
-    // The db (Task 1) computes fingerprints with ssh-key 0.6.x while russh 0.62
+    // The db computes fingerprints with ssh-key 0.6.x while russh 0.62
     // pulls ssh-key 0.7. SHA-256 fingerprints are spec-defined, so both must
     // produce the identical string for auth lookups to line up.
     #[test]
