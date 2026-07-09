@@ -6,7 +6,7 @@ use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use gitfee_db::{DbError, TokenInfo, User};
+use gitfee_db::{DbError, KeyInfo, TokenInfo, User};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -28,6 +28,7 @@ pub fn db_error_response(e: &DbError) -> Response {
     let (code, slug) = match e {
         DbError::Conflict => (StatusCode::CONFLICT, "conflict"),
         DbError::InvalidName => (StatusCode::BAD_REQUEST, "invalid_name"),
+        DbError::InvalidKey => (StatusCode::BAD_REQUEST, "invalid_key"),
         DbError::BadCredentials => (StatusCode::UNAUTHORIZED, "bad_credentials"),
         _ => (StatusCode::INTERNAL_SERVER_ERROR, "internal"),
     };
@@ -82,6 +83,10 @@ fn token_info_json(t: &TokenInfo) -> serde_json::Value {
     json!({ "id": t.id, "name": t.name, "created_at": t.created_at })
 }
 
+fn key_info_json(k: &KeyInfo) -> serde_json::Value {
+    json!({ "id": k.id, "name": k.name, "algo": k.algo, "fingerprint": k.fingerprint, "created_at": k.created_at })
+}
+
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/auth/register", post(register))
@@ -90,6 +95,8 @@ pub fn routes() -> Router<AppState> {
         .route("/auth/me", get(me))
         .route("/auth/tokens", post(create_token).get(list_tokens))
         .route("/auth/tokens/{id}", axum::routing::delete(delete_token))
+        .route("/auth/keys", post(create_key).get(list_keys))
+        .route("/auth/keys/{id}", axum::routing::delete(delete_key))
 }
 
 #[derive(Deserialize)]
@@ -108,6 +115,12 @@ struct LoginReq {
 #[derive(Deserialize)]
 struct CreateTokenReq {
     name: String,
+}
+
+#[derive(Deserialize)]
+struct CreateKeyReq {
+    name: String,
+    key: String,
 }
 
 async fn register(State(state): State<AppState>, Json(req): Json<RegisterReq>) -> Response {
@@ -189,6 +202,38 @@ async fn delete_token(
     Path(id): Path<i64>,
 ) -> Response {
     match state.db.delete_token(user.0.id, id).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => db_error_response(&e),
+    }
+}
+
+async fn create_key(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Json(req): Json<CreateKeyReq>,
+) -> Response {
+    match state.db.add_key(user.0.id, &req.name, &req.key).await {
+        Ok(info) => (StatusCode::CREATED, Json(key_info_json(&info))).into_response(),
+        Err(e) => db_error_response(&e),
+    }
+}
+
+async fn list_keys(State(state): State<AppState>, user: AuthUser) -> Response {
+    match state.db.list_keys(user.0.id).await {
+        Ok(list) => {
+            let arr: Vec<serde_json::Value> = list.iter().map(key_info_json).collect();
+            (StatusCode::OK, Json(arr)).into_response()
+        }
+        Err(e) => db_error_response(&e),
+    }
+}
+
+async fn delete_key(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(id): Path<i64>,
+) -> Response {
+    match state.db.delete_key(user.0.id, id).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => db_error_response(&e),
     }
@@ -399,6 +444,83 @@ mod tests {
             app(),
             "GET",
             "/auth/tokens",
+            Some(&session),
+            serde_json::Value::Null,
+        )
+        .await;
+        assert!(j.as_array().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn key_crud_flow() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = test_app_state(Store::new(tmp.path()), PushConfig::disabled()).await;
+        let app = || router(state.clone());
+        let (_s, j) = call(
+            app(),
+            "POST",
+            "/auth/register",
+            None,
+            serde_json::json!({"username":"alice","email":"a@e.co","password":"s3cret"}),
+        )
+        .await;
+        let session = j["token"].as_str().unwrap().to_string();
+
+        // no session -> 401
+        let (s, _) = call(app(), "GET", "/auth/keys", None, serde_json::Value::Null).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+
+        // valid key -> 201 with fingerprint
+        let key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHe0Y62Q2my8QZcsHMXXjfOC2s7xoY3fXxIVclCHIHK8 dimfeb@DF19-Universe.local";
+        let (s, j) = call(
+            app(),
+            "POST",
+            "/auth/keys",
+            Some(&session),
+            serde_json::json!({"name":"laptop","key":key}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED);
+        assert!(j["fingerprint"].as_str().unwrap().starts_with("SHA256:"));
+        let id = j["id"].as_i64().unwrap();
+
+        // list -> 200 length 1
+        let (s, j) = call(
+            app(),
+            "GET",
+            "/auth/keys",
+            Some(&session),
+            serde_json::Value::Null,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(j.as_array().unwrap().len(), 1);
+
+        // malformed -> 400
+        let (s, _) = call(
+            app(),
+            "POST",
+            "/auth/keys",
+            Some(&session),
+            serde_json::json!({"name":"x","key":"nope"}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+
+        // delete -> 204 then empty
+        let (s, _) = call(
+            app(),
+            "DELETE",
+            &format!("/auth/keys/{id}"),
+            Some(&session),
+            serde_json::Value::Null,
+        )
+        .await;
+        assert_eq!(s, StatusCode::NO_CONTENT);
+        let (_s, j) = call(
+            app(),
+            "GET",
+            "/auth/keys",
             Some(&session),
             serde_json::Value::Null,
         )
