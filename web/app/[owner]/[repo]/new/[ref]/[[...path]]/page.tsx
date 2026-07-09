@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import { getRepoSummary } from "@/lib/api";
 import { orNotFound } from "@/lib/not-found";
+import { getSessionToken } from "@/lib/session";
 import { FileEditor } from "@/components/repo/file-editor";
 
 type Params = Promise<{ owner: string; repo: string; ref: string; path?: string[] }>;
@@ -18,7 +19,7 @@ export async function generateMetadata({
 export default async function NewFilePage({ params }: { params: Params }) {
   const { owner, repo, ref, path } = await params;
   const baseDir = (path ?? []).join("/");
-  await orNotFound(getRepoSummary(owner, repo));
+  await orNotFound(getRepoSummary(owner, repo, await getSessionToken()));
   return (
     <div className="py-6">
       <FileEditor

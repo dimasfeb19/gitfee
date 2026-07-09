@@ -2,6 +2,7 @@ import type { Metadata } from "next";
 import { cookies } from "next/headers";
 import { getBlob, getRepoSummary, getTree } from "@/lib/api";
 import { orNotFound } from "@/lib/not-found";
+import { getSessionToken } from "@/lib/session";
 import { FILES_COLLAPSED_COOKIE } from "@/lib/utils";
 import { FileEditor } from "@/components/repo/file-editor";
 import { EmptyState } from "@/components/ui/empty-state";
@@ -25,12 +26,13 @@ export default async function EditFilePage({ params }: { params: Params }) {
   const filename = path[path.length - 1] ?? "";
   const initialCollapsed =
     (await cookies()).get(FILES_COLLAPSED_COOKIE)?.value === "1";
+  const token = await getSessionToken();
 
   const [summary, rootEntries, blob] = await orNotFound(
     Promise.all([
-      getRepoSummary(owner, repo),
-      getTree(owner, repo, ref, ""),
-      getBlob(owner, repo, ref, filePath),
+      getRepoSummary(owner, repo, token),
+      getTree(owner, repo, ref, "", token),
+      getBlob(owner, repo, ref, filePath, token),
     ]),
   );
 

@@ -1,4 +1,5 @@
 import { ApiNotFound, getBlob } from "@/lib/api";
+import { getSessionToken } from "@/lib/session";
 
 export async function GET(
   _req: Request,
@@ -7,7 +8,7 @@ export async function GET(
   const { owner, repo, ref, path } = await params;
   const filePath = (path ?? []).join("/");
   try {
-    const blob = await getBlob(owner, repo, ref, filePath);
+    const blob = await getBlob(owner, repo, ref, filePath, await getSessionToken());
     return new Response(blob.content, {
       headers: {
         "content-type": "text/plain; charset=utf-8",

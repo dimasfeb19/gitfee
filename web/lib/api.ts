@@ -27,8 +27,11 @@ export type CommitInfo = {
 
 export class ApiNotFound extends Error {}
 
-async function apiGet<T>(path: string): Promise<T> {
-  const res = await fetch(`${BASE}${path}`);
+async function apiGet<T>(path: string, token?: string | null): Promise<T> {
+  const res = await fetch(`${BASE}${path}`, {
+    headers: token ? { authorization: `Bearer ${token}` } : undefined,
+    cache: "no-store",
+  });
   if (res.status === 404) throw new ApiNotFound(path);
   if (!res.ok) throw new Error(`API ${res.status} for ${path}`);
   return (await res.json()) as T;
@@ -251,24 +254,46 @@ export async function deleteKey(sessionToken: string, id: number): Promise<{ ok:
   return { ok: res.ok, status: res.status };
 }
 
-export const getRepos = () => apiGet<RepoRef[]>(`/api/repos`);
+export const getRepos = (token?: string | null) =>
+  apiGet<RepoRef[]>(`/api/repos`, token);
 
-export const getRepoSummary = (owner: string, repo: string) =>
-  apiGet<RepoSummary>(`/api/repos/${enc(owner)}/${enc(repo)}`);
+export const getRepoSummary = (owner: string, repo: string, token?: string | null) =>
+  apiGet<RepoSummary>(`/api/repos/${enc(owner)}/${enc(repo)}`, token);
 
-export const getTree = (owner: string, repo: string, ref: string, path: string) =>
+export const getTree = (
+  owner: string,
+  repo: string,
+  ref: string,
+  path: string,
+  token?: string | null,
+) =>
   apiGet<TreeEntry[]>(
     `/api/repos/${enc(owner)}/${enc(repo)}/tree/${enc(ref)}${path ? `/${encPath(path)}` : ""}`,
+    token,
   );
 
-export const getBlob = (owner: string, repo: string, ref: string, path: string) =>
+export const getBlob = (
+  owner: string,
+  repo: string,
+  ref: string,
+  path: string,
+  token?: string | null,
+) =>
   apiGet<BlobContent>(
     `/api/repos/${enc(owner)}/${enc(repo)}/blob/${enc(ref)}/${encPath(path)}`,
+    token,
   );
 
-export const getCommits = (owner: string, repo: string, ref: string, page = 1) =>
+export const getCommits = (
+  owner: string,
+  repo: string,
+  ref: string,
+  page = 1,
+  token?: string | null,
+) =>
   apiGet<CommitInfo[]>(
     `/api/repos/${enc(owner)}/${enc(repo)}/commits/${enc(ref)}?page=${page}`,
+    token,
   );
 
 export type DiffStatus = "added" | "modified" | "deleted" | "renamed";
@@ -301,5 +326,9 @@ export type CommitDetail = {
   files: FileDiff[];
 };
 
-export const getCommitDetail = (owner: string, repo: string, sha: string) =>
-  apiGet<CommitDetail>(`/api/repos/${enc(owner)}/${enc(repo)}/commit/${enc(sha)}`);
+export const getCommitDetail = (
+  owner: string,
+  repo: string,
+  sha: string,
+  token?: string | null,
+) => apiGet<CommitDetail>(`/api/repos/${enc(owner)}/${enc(repo)}/commit/${enc(sha)}`, token);

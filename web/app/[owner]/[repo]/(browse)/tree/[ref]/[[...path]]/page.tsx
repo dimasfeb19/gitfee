@@ -16,6 +16,7 @@ export async function generateMetadata({
 }
 import { getCommits, getRepoSummary, getTree } from "@/lib/api";
 import { orNotFound } from "@/lib/not-found";
+import { getSessionToken } from "@/lib/session";
 import { FILES_COLLAPSED_COOKIE, refHref, repoHref } from "@/lib/utils";
 import { TreeExplorer } from "@/components/repo/tree-explorer";
 import { PathBreadcrumbs } from "@/components/repo/path-breadcrumbs";
@@ -31,12 +32,13 @@ export default async function TreePage({
   const { owner, repo, ref, path } = await params;
   const dirPath = (path ?? []).join("/");
   const initialCollapsed = (await cookies()).get(FILES_COLLAPSED_COOKIE)?.value === "1";
+  const token = await getSessionToken();
   const [summary, rootEntries, entries, commits] = await orNotFound(
     Promise.all([
-      getRepoSummary(owner, repo),
-      getTree(owner, repo, ref, ""),
-      getTree(owner, repo, ref, dirPath),
-      getCommits(owner, repo, ref, 1),
+      getRepoSummary(owner, repo, token),
+      getTree(owner, repo, ref, "", token),
+      getTree(owner, repo, ref, dirPath, token),
+      getCommits(owner, repo, ref, 1, token),
     ]),
   );
   const latest = commits[0] ?? null;

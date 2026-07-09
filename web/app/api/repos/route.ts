@@ -6,7 +6,7 @@ export const dynamic = "force-dynamic";
 
 export async function GET() {
   try {
-    return Response.json(await getRepos());
+    return Response.json(await getRepos(await getSessionToken()));
   } catch {
     return Response.json([], { status: 200 });
   }

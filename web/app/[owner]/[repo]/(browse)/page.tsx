@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import { getRepoSummary, getTree, getBlob, getCommits } from "@/lib/api";
 import { orNotFound } from "@/lib/not-found";
+import { getSessionToken } from "@/lib/session";
 
 export async function generateMetadata({
   params,
@@ -23,8 +24,9 @@ export default async function RepoPage({
   params: Promise<{ owner: string; repo: string }>;
 }) {
   const { owner, repo } = await params;
+  const token = await getSessionToken();
   const cloneUrl = `${process.env.GITFEE_CLONE_BASE_URL ?? "http://127.0.0.1:8080"}/${owner}/${repo}.git`;
-  const summary = await orNotFound(getRepoSummary(owner, repo));
+  const summary = await orNotFound(getRepoSummary(owner, repo, token));
   const ref = summary.default_branch;
   if (!ref) {
     return (
@@ -35,12 +37,14 @@ export default async function RepoPage({
     );
   }
   const [entries, commits] = await orNotFound(
-    Promise.all([getTree(owner, repo, ref, ""), getCommits(owner, repo, ref, 1)]),
+    Promise.all([getTree(owner, repo, ref, "", token), getCommits(owner, repo, ref, 1, token)]),
   );
   const latest = commits[0] ?? null;
   const contributors = [...new Set(commits.map((c) => c.author_name))];
   const readme = entries.find((e) => e.kind === "blob" && /^readme(\.md)?$/i.test(e.name));
-  const readmeBlob = readme ? await orNotFound(getBlob(owner, repo, ref, readme.name)) : null;
+  const readmeBlob = readme
+    ? await orNotFound(getBlob(owner, repo, ref, readme.name, token))
+    : null;
 
   return (
     <div className="grid grid-cols-1 gap-6 lg:grid-cols-[1fr_296px]">

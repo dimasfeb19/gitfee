@@ -1,5 +1,6 @@
 import type { EntryKind } from "@/lib/api";
 import { getTree } from "@/lib/api";
+import { getSessionToken } from "@/lib/session";
 
 // "Go to file" finder: walk the whole tree into a flat path list. Capped to keep
 // very large repos bounded (a real recursive-tree API endpoint is the follow-up).
@@ -14,12 +15,13 @@ export async function GET(req: Request) {
   const ref = searchParams.get("ref") ?? "";
 
   const out: { path: string; kind: EntryKind }[] = [];
+  const token = await getSessionToken();
 
   async function walk(path: string): Promise<void> {
     if (out.length >= MAX) return;
     let entries;
     try {
-      entries = await getTree(owner, repo, ref, path);
+      entries = await getTree(owner, repo, ref, path, token);
     } catch {
       return;
     }

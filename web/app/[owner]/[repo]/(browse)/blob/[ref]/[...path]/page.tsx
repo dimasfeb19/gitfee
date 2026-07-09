@@ -2,6 +2,7 @@ import type { Metadata } from "next";
 import { cookies } from "next/headers";
 import { getBlob, getCommits, getRepoSummary, getTree } from "@/lib/api";
 import { orNotFound } from "@/lib/not-found";
+import { getSessionToken } from "@/lib/session";
 import {
   FILES_COLLAPSED_COOKIE,
   SYMBOLS_COLLAPSED_COOKIE,
@@ -37,12 +38,13 @@ export default async function BlobPage({
   const initialCollapsed = cookieStore.get(FILES_COLLAPSED_COOKIE)?.value === "1";
   // Symbols panel is open unless a "1" (collapsed) cookie says otherwise.
   const initialSymbolsOpen = cookieStore.get(SYMBOLS_COLLAPSED_COOKIE)?.value !== "1";
+  const token = await getSessionToken();
   const [summary, rootEntries, blob, commits] = await orNotFound(
     Promise.all([
-      getRepoSummary(owner, repo),
-      getTree(owner, repo, ref, ""),
-      getBlob(owner, repo, ref, filePath),
-      getCommits(owner, repo, ref, 1),
+      getRepoSummary(owner, repo, token),
+      getTree(owner, repo, ref, "", token),
+      getBlob(owner, repo, ref, filePath, token),
+      getCommits(owner, repo, ref, 1, token),
     ]),
   );
   const latest = commits[0] ?? null;

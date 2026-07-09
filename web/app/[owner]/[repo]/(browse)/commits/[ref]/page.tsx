@@ -19,6 +19,7 @@ export async function generateMetadata({
 import { Chip, Link } from "@heroui/react";
 import { getCommits, getRepoSummary } from "@/lib/api";
 import { orNotFound } from "@/lib/not-found";
+import { getSessionToken } from "@/lib/session";
 import { refHref, repoHref } from "@/lib/utils";
 import { BranchSelect } from "@/components/repo/branch-select";
 import { CommitTimeline } from "@/components/repo/commit-timeline";
@@ -33,9 +34,10 @@ export default async function CommitsPage({
   const { owner, repo, ref } = await params;
   const { path } = await searchParams;
   const isHistory = path !== undefined;
+  const token = await getSessionToken();
 
   const [summary, commits] = await orNotFound(
-    Promise.all([getRepoSummary(owner, repo), getCommits(owner, repo, ref, 1)]),
+    Promise.all([getRepoSummary(owner, repo, token), getCommits(owner, repo, ref, 1, token)]),
   );
 
   return (

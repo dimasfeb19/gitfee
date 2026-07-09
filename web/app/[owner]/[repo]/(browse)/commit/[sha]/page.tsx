@@ -4,6 +4,7 @@ import { Avatar, Surface } from "@heroui/react";
 import { GitBranch } from "lucide-react";
 import { getCommitDetail, getRepoSummary } from "@/lib/api";
 import { orNotFound } from "@/lib/not-found";
+import { getSessionToken } from "@/lib/session";
 import { COMMIT_SIDEBAR_COOKIE, DIFF_LAYOUT_COOKIE, initials, refHref } from "@/lib/utils";
 import { highlightDiffFile } from "@/lib/highlight-diff";
 import { RelativeTime } from "@/components/ui/relative-time";
@@ -22,7 +23,7 @@ export async function generateMetadata({
   // Title as "<subject> · owner/repo@<short>". Falls back if the commit
   // can't be loaded (deduped with the page's own fetch via request memoization).
   try {
-    const detail = await getCommitDetail(owner, repo, sha);
+    const detail = await getCommitDetail(owner, repo, sha, await getSessionToken());
     const subject = detail.message.split("\n")[0];
     return { title: `${subject} · ${owner}/${repo}@${detail.sha.slice(0, 7)}` };
   } catch {
@@ -43,9 +44,10 @@ export default async function CommitPage({
   params: Promise<{ owner: string; repo: string; sha: string }>;
 }) {
   const { owner, repo, sha } = await params;
+  const token = await getSessionToken();
 
   const [detail, summary] = await orNotFound(
-    Promise.all([getCommitDetail(owner, repo, sha), getRepoSummary(owner, repo)]),
+    Promise.all([getCommitDetail(owner, repo, sha, token), getRepoSummary(owner, repo, token)]),
   );
   const files = await Promise.all(detail.files.map(highlightDiffFile));
 
