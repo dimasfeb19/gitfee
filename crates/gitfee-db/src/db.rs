@@ -1,6 +1,6 @@
 use crate::error::DbError;
-use sqlx::any::AnyPoolOptions;
 use sqlx::AnyPool;
+use sqlx::any::AnyPoolOptions;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Backend {
@@ -87,6 +87,12 @@ impl Db {
                  token_hash TEXT PRIMARY KEY, user_id {int} NOT NULL, \
                  expires_at {int} NOT NULL, created_at {int} NOT NULL)"
             ),
+            format!(
+                "CREATE TABLE IF NOT EXISTS tokens (\
+                 id {id_pk}, user_id {int} NOT NULL REFERENCES users(id), \
+                 name TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE, \
+                 created_at {int} NOT NULL)"
+            ),
         ];
         for s in stmts {
             sqlx::query(&s).execute(&self.pool).await?;
@@ -107,7 +113,7 @@ pub(crate) mod tests {
     async fn connect_creates_tables() {
         let db = mem_db().await;
         // Querying each table with a trivial predicate succeeds once it exists.
-        for table in ["users", "repos", "sessions"] {
+        for table in ["users", "repos", "sessions", "tokens"] {
             let sql = format!("SELECT COUNT(*) FROM {table}");
             let (count,): (i64,) = sqlx::query_as(&sql).fetch_one(&db.pool).await.unwrap();
             assert_eq!(count, 0);
