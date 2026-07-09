@@ -16,6 +16,10 @@ pub enum DbError {
     InvalidName,
     #[error("invalid ssh key")]
     InvalidKey,
+    #[error("invalid role")]
+    InvalidRole,
+    #[error("the repo owner cannot be a collaborator")]
+    OwnerIsCollaborator,
     #[error("unsupported database url")]
     UnsupportedUrl,
 }

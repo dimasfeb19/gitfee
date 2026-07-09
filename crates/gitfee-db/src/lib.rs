@@ -1,4 +1,5 @@
 mod access;
+mod collab;
 mod db;
 mod error;
 mod key;
@@ -9,6 +10,7 @@ mod token;
 mod user;
 
 pub use access::{Access, access_level};
+pub use collab::Collaborator;
 pub use db::{Backend, Db};
 pub use error::DbError;
 pub use key::KeyInfo;

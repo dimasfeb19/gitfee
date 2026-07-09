@@ -57,6 +57,18 @@ impl Db {
         };
         let pool = AnyPoolOptions::new()
             .max_connections(max_conns)
+            .after_connect(move |conn, _meta| {
+                Box::pin(async move {
+                    // SQLite ignores REFERENCES unless this is set per connection,
+                    // which would leave `collaborators` ON DELETE CASCADE inert.
+                    if kind == Backend::Sqlite {
+                        sqlx::query("PRAGMA foreign_keys = ON")
+                            .execute(&mut *conn)
+                            .await?;
+                    }
+                    Ok(())
+                })
+            })
             .connect(url)
             .await?;
         let db = Db { pool, kind };
@@ -99,6 +111,13 @@ impl Db {
                  name TEXT NOT NULL, algo TEXT NOT NULL, key_blob TEXT NOT NULL, \
                  fingerprint TEXT NOT NULL UNIQUE, created_at {int} NOT NULL)"
             ),
+            format!(
+                "CREATE TABLE IF NOT EXISTS collaborators (\
+                 repo_id {int} NOT NULL REFERENCES repos(id) ON DELETE CASCADE, \
+                 user_id {int} NOT NULL REFERENCES users(id), \
+                 role TEXT NOT NULL, created_at {int} NOT NULL, \
+                 PRIMARY KEY (repo_id, user_id))"
+            ),
         ];
         for s in stmts {
             sqlx::query(&s).execute(&self.pool).await?;
@@ -119,7 +138,7 @@ pub(crate) mod tests {
     async fn connect_creates_tables() {
         let db = mem_db().await;
         // Querying each table with a trivial predicate succeeds once it exists.
-        for table in ["users", "repos", "sessions", "tokens", "user_keys"] {
+        for table in ["users", "repos", "sessions", "tokens", "user_keys", "collaborators"] {
             let sql = format!("SELECT COUNT(*) FROM {table}");
             let (count,): (i64,) = sqlx::query_as(&sql).fetch_one(&db.pool).await.unwrap();
             assert_eq!(count, 0);

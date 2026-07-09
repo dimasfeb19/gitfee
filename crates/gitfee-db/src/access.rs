@@ -9,6 +9,30 @@ pub enum Access {
     Admin,
 }
 
+impl Access {
+    /// The value stored in `collaborators.role`. `None` is the absence of a
+    /// grant and therefore has no stored representation.
+    pub fn as_role_str(self) -> Option<&'static str> {
+        match self {
+            Access::None => None,
+            Access::Read => Some("read"),
+            Access::Write => Some("write"),
+            Access::Admin => Some("admin"),
+        }
+    }
+
+    /// Parse a stored role. An unrecognised value yields `None`, so a corrupt
+    /// row grants nothing instead of defaulting to read.
+    pub fn from_role_str(s: &str) -> Option<Access> {
+        match s {
+            "read" => Some(Access::Read),
+            "write" => Some(Access::Write),
+            "admin" => Some(Access::Admin),
+            _ => None,
+        }
+    }
+}
+
 pub fn access_level(repo: &Repo, viewer: Option<i64>) -> Access {
     match viewer {
         Some(id) if id == repo.owner_id => Access::Admin,
@@ -61,5 +85,18 @@ mod tests {
     fn owner_may_write_others_may_not() {
         assert!(access_level(&repo("public"), Some(7)) >= Access::Write);
         assert!(access_level(&repo("public"), Some(99)) < Access::Write);
+    }
+
+    #[test]
+    fn role_strings_round_trip_and_reject_junk() {
+        for a in [Access::Read, Access::Write, Access::Admin] {
+            assert_eq!(Access::from_role_str(a.as_role_str().unwrap()), Some(a));
+        }
+        // `None` is the absence of a grant, so it has no stored representation.
+        assert_eq!(Access::None.as_role_str(), None);
+        // Anything unrecognised fails closed rather than defaulting to read.
+        assert_eq!(Access::from_role_str("owner"), None);
+        assert_eq!(Access::from_role_str("READ"), None);
+        assert_eq!(Access::from_role_str(""), None);
     }
 }
