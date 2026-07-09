@@ -1,5 +1,7 @@
 /* Tailwind CSS v4: must be imported first */
 @import "tailwindcss";
+/* prose classes for rendered README markdown */
+@plugin "@tailwindcss/typography";
 /* HeroUI v3 core styles: must come after Tailwind */
 @import "@heroui/styles";
 

@@ -1,10 +1,9 @@
-import { marked } from "marked";
 import { Card } from "@heroui/react";
 import { BookOpen, List, Pencil } from "lucide-react";
+import { renderMarkdown } from "@/lib/markdown";
 
-// NOTE: marked does not sanitize HTML; acceptable for operator-seeded repos (backlog).
 export async function ReadmeCard({ source }: { source: string }) {
-  const html = await marked.parse(source, { async: true });
+  const html = await renderMarkdown(source);
   return (
     <Card className="overflow-hidden rounded-[var(--radius)] p-0">
       <div className="flex items-center justify-between border-b border-border px-4 py-3">
