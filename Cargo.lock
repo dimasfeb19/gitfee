@@ -1202,6 +1202,7 @@ dependencies = [
  "git2",
  "gitfee-db",
  "gitfee-git",
+ "gitfee-ssh",
  "http-body-util",
  "serde",
  "serde_json",

@@ -40,6 +40,27 @@ async fn main() {
         sessions,
         session_ttl,
     };
+    let ssh_addr = std::env::var("GITFEE_SSH_ADDR").unwrap_or_else(|_| "127.0.0.1:4487".into());
+    let ssh_host_key = std::env::var("GITFEE_SSH_HOST_KEY_PATH")
+        .unwrap_or_else(|_| "data/ssh/host_ed25519".into());
+    {
+        let ssh_ctx = gitfee_ssh::SshContext {
+            db: state.db.clone(),
+            store: state.store.clone(),
+        };
+        let ssh_config = gitfee_ssh::SshConfig {
+            addr: ssh_addr.clone(),
+            host_key_path: ssh_host_key.into(),
+            push_create: state.push.create,
+        };
+        tokio::spawn(async move {
+            if let Err(e) = gitfee_ssh::serve(ssh_config, ssh_ctx).await {
+                eprintln!("gitfee: ssh server error: {e}");
+            }
+        });
+        println!("gitfee-ssh listening on {ssh_addr}");
+    }
+
     let app = router(state);
 
     let listener = tokio::net::TcpListener::bind(&addr).await.unwrap();

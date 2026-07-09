@@ -23,6 +23,9 @@ export GITFEE_DATABASE_URL := "sqlite://./data/gitfee.db?mode=rwc"
 export GITFEE_SESSION_BACKEND := "sql" # sql | redis
 export GITFEE_REDIS_URL := "redis://" + HOST + ":6399"
 export GITFEE_SESSION_TTL_SECS := "604800" # 7 days; also the web session-cookie max-age
+export GITFEE_SSH_ADDR := HOST + ":4487" # uncommon dev port for the embedded ssh server
+export GITFEE_SSH_HOST_KEY_PATH := "data/ssh/host_ed25519"
+export GITFEE_SSH_CLONE_BASE := "ssh://git@" + HOST + ":4487"
 
 # Run the API and web dev servers together.
 [parallel]
