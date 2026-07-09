@@ -6,6 +6,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use gitfee_db::{Access, access_level};
 use gitfee_git::GitError;
 use serde::Deserialize;
 use std::process::Stdio;
@@ -92,8 +93,55 @@ fn map_path_err(e: GitError) -> Response {
     }
 }
 
+/// The viewer behind a Basic credential. `Ok(None)` covers absent, malformed,
+/// and unverifiable credentials alike — all of them get a challenge, never a 404.
+#[allow(clippy::result_large_err)]
+async fn basic_viewer(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<Option<gitfee_db::User>, Response> {
+    let Some((_user_field, token)) = parse_basic(headers) else {
+        return Ok(None);
+    };
+    let uid = match state.db.verify_token(&token).await {
+        Ok(Some(uid)) => uid,
+        Ok(None) => return Ok(None),
+        Err(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+    };
+    state
+        .db
+        .find_user(uid)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+/// Authorize a fetch. Without a verified viewer the answer is a challenge, so
+/// git prompts; with one, an unreadable repo is indistinguishable from a
+/// missing one.
+#[allow(clippy::result_large_err)]
+async fn authorize_read(
+    state: &AppState,
+    owner: &str,
+    name: &str,
+    headers: &HeaderMap,
+) -> Result<std::path::PathBuf, Response> {
+    let viewer = basic_viewer(state, headers).await?;
+    let repo = state
+        .db
+        .find_repo(owner, name)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
+    match repo {
+        Some(r) if access_level(&r, viewer.as_ref().map(|u| u.id)) >= Access::Read => {
+            state.store.repo_path(&r.owner, &r.name).map_err(map_path_err)
+        }
+        _ if viewer.is_none() => Err(unauthorized()),
+        _ => Err(StatusCode::NOT_FOUND.into_response()),
+    }
+}
+
 /// Authenticate a push by its Basic-auth token and authorize it against repo
-/// ownership, returning the on-disk repo path. The username field is ignored;
+/// access, returning the on-disk repo path. The username field is ignored;
 /// the token identifies the user. Push-create makes a repo owned by the token
 /// user when the URL owner matches their username.
 #[allow(clippy::result_large_err)]
@@ -103,22 +151,12 @@ async fn authorize_push(
     name: &str,
     headers: &HeaderMap,
 ) -> Result<std::path::PathBuf, Response> {
-    let Some((_user_field, token)) = parse_basic(headers) else {
+    let Some(user) = basic_viewer(state, headers).await? else {
         return Err(unauthorized());
-    };
-    let uid = match state.db.verify_token(&token).await {
-        Ok(Some(uid)) => uid,
-        Ok(None) => return Err(unauthorized()),
-        Err(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR.into_response()),
-    };
-    let user = match state.db.find_user(uid).await {
-        Ok(Some(u)) => u,
-        Ok(None) => return Err(unauthorized()),
-        Err(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR.into_response()),
     };
     match state.db.find_repo(owner, name).await {
         Ok(Some(repo)) => {
-            if repo.owner_id != user.id {
+            if access_level(&repo, Some(user.id)) < Access::Write {
                 return Err(StatusCode::FORBIDDEN.into_response());
             }
             state
@@ -284,12 +322,9 @@ async fn get_info_refs(
     let name = strip_git_suffix(&repo);
     match q.service.as_deref() {
         Some("git-upload-pack") => {
-            let path = match state.store.repo_path(&owner, name) {
+            let path = match authorize_read(&state, &owner, name, &headers).await {
                 Ok(p) => p,
-                Err(GitError::RepoNotFound) | Err(GitError::InvalidName) => {
-                    return StatusCode::NOT_FOUND.into_response();
-                }
-                Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+                Err(resp) => return resp,
             };
             advertise(&path, "git-upload-pack", &headers).await
         }
@@ -319,12 +354,9 @@ async fn post_upload_pack(
     }
 
     let name = strip_git_suffix(&repo);
-    let path = match state.store.repo_path(&owner, name) {
+    let path = match authorize_read(&state, &owner, name, &headers).await {
         Ok(p) => p,
-        Err(GitError::RepoNotFound) | Err(GitError::InvalidName) => {
-            return StatusCode::NOT_FOUND.into_response();
-        }
-        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        Err(resp) => return resp,
     };
 
     let input = match decode_body(&headers, &body) {
@@ -400,7 +432,48 @@ mod tests {
     async fn app_with_seed(tmp: &tempfile::TempDir) -> axum::Router {
         seed(tmp.path(), "demo", "hello");
         let state = test_app_state(Store::new(tmp.path()), PushConfig::disabled()).await;
+        let demo = state.db.create_user("demo", "demo@e.co", "p").await.unwrap();
+        state
+            .db
+            .create_repo(demo.id, "hello", "public")
+            .await
+            .unwrap();
         crate::handlers::router(state)
+    }
+
+    /// Router where alice owns a private "secret" and a public "open", bob is a
+    /// stranger with a PAT. Returns (router, alice_pat, bob_pat).
+    async fn read_fixture(tmp: &tempfile::TempDir) -> (axum::Router, String, String) {
+        let state = test_app_state(Store::new(tmp.path()), PushConfig::disabled()).await;
+        let alice = state.db.create_user("alice", "a@e.co", "p").await.unwrap();
+        state
+            .db
+            .create_repo(alice.id, "secret", "private")
+            .await
+            .unwrap();
+        state
+            .db
+            .create_repo(alice.id, "open", "public")
+            .await
+            .unwrap();
+        seed(tmp.path(), "alice", "secret");
+        seed(tmp.path(), "alice", "open");
+        let (alice_pat, _) = state.db.create_token(alice.id, "dev").await.unwrap();
+        let bob = state.db.create_user("bob", "b@e.co", "p").await.unwrap();
+        let (bob_pat, _) = state.db.create_token(bob.id, "dev").await.unwrap();
+        (crate::handlers::router(state), alice_pat, bob_pat)
+    }
+
+    async fn info_refs(
+        app: axum::Router,
+        path: &str,
+        auth: Option<String>,
+    ) -> axum::http::Response<Body> {
+        let mut req = Request::builder().uri(format!("{path}/info/refs?service=git-upload-pack"));
+        if let Some(a) = auth {
+            req = req.header("authorization", a);
+        }
+        app.oneshot(req.body(Body::empty()).unwrap()).await.unwrap()
     }
 
     /// A router where user "demo" owns "demo/hello" (db row + on-disk bare repo)
@@ -582,7 +655,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn info_refs_missing_repo_is_404() {
+    async fn info_refs_missing_repo_challenges_anonymous() {
         let tmp = tempfile::TempDir::new().unwrap();
         let app = app_with_seed(&tmp).await;
         let res = app
@@ -594,7 +667,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]
@@ -616,7 +689,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn upload_pack_missing_repo_is_404() {
+    async fn upload_pack_missing_repo_challenges_anonymous() {
         let tmp = tempfile::TempDir::new().unwrap();
         let app = app_with_seed(&tmp).await;
         let res = app
@@ -630,7 +703,88 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn anonymous_read_of_private_or_missing_repo_challenges_identically() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (app, _alice, _bob) = read_fixture(&tmp).await;
+
+        let private = info_refs(app.clone(), "/alice/secret", None).await;
+        let missing = info_refs(app.clone(), "/alice/ghost", None).await;
+
+        assert_eq!(private.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(missing.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            private.headers().get("www-authenticate").unwrap(),
+            "Basic realm=\"gitfee\""
+        );
+        assert_eq!(
+            private.headers().get("www-authenticate"),
+            missing.headers().get("www-authenticate")
+        );
+    }
+
+    #[tokio::test]
+    async fn authenticated_stranger_cannot_distinguish_private_from_missing() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (app, _alice, bob) = read_fixture(&tmp).await;
+        let auth = basic_header("bob", &bob);
+
+        let private = info_refs(app.clone(), "/alice/secret", Some(auth.clone())).await;
+        let missing = info_refs(app.clone(), "/alice/ghost", Some(auth)).await;
+
+        assert_eq!(private.status(), StatusCode::NOT_FOUND);
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn bad_credentials_challenge_rather_than_404() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (app, _alice, _bob) = read_fixture(&tmp).await;
+        let res = info_refs(
+            app,
+            "/alice/secret",
+            Some(basic_header("alice", "gitfee_pat_garbage")),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn owner_reads_private_and_anyone_reads_public() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (app, alice, _bob) = read_fixture(&tmp).await;
+
+        let owned = info_refs(
+            app.clone(),
+            "/alice/secret",
+            Some(basic_header("alice", &alice)),
+        )
+        .await;
+        assert_eq!(owned.status(), StatusCode::OK);
+
+        let public = info_refs(app.clone(), "/alice/open", None).await;
+        assert_eq!(public.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn upload_pack_post_is_gated_too() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (app, _alice, _bob) = read_fixture(&tmp).await;
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/alice/secret/git-upload-pack")
+                    .header("content-type", "application/x-git-upload-pack-request")
+                    .body(Body::from("0000"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]
@@ -699,6 +853,12 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         seed(tmp.path(), "demo", "hello");
         let state = test_app_state(Store::new(tmp.path()), PushConfig::disabled()).await;
+        let demo = state.db.create_user("demo", "demo@e.co", "p").await.unwrap();
+        state
+            .db
+            .create_repo(demo.id, "hello", "public")
+            .await
+            .unwrap();
         let app = crate::handlers::router(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
