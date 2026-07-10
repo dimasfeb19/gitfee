@@ -935,6 +935,24 @@ mod tests {
             .unwrap()
     }
 
+    /// Clone with Basic credentials in the URL. The username field is ignored;
+    /// the token identifies the user.
+    async fn clone_auth(
+        addr: std::net::SocketAddr,
+        userinfo: &str,
+        url_path: &str,
+        dest: &std::path::Path,
+    ) -> std::process::Output {
+        tokio::process::Command::new("git")
+            .arg("clone")
+            .arg(format!("http://{userinfo}@{addr}{url_path}"))
+            .arg(dest)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output()
+            .await
+            .unwrap()
+    }
+
     #[tokio::test]
     async fn real_git_clone_succeeds() {
         let (addr, tmp) = serve_seeded().await;
@@ -1020,8 +1038,15 @@ mod tests {
     }
 
     /// Serve with push-create configurable; user "demo" holds a PAT. Returns
-    /// (addr, tmp, demo_token).
-    async fn serve_with_push(create: bool) -> (std::net::SocketAddr, tempfile::TempDir, String) {
+    /// (addr, tmp, demo_token, db).
+    async fn serve_with_push(
+        create: bool,
+    ) -> (
+        std::net::SocketAddr,
+        tempfile::TempDir,
+        String,
+        std::sync::Arc<gitfee_db::Db>,
+    ) {
         let tmp = tempfile::TempDir::new().unwrap();
         let state = test_app_state(Store::new(tmp.path()), PushConfig { create }).await;
         let demo = state
@@ -1030,13 +1055,14 @@ mod tests {
             .await
             .unwrap();
         let (tok, _) = state.db.create_token(demo.id, "dev").await.unwrap();
+        let db = state.db.clone();
         let app = crate::handlers::router(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
-        (addr, tmp, tok)
+        (addr, tmp, tok, db)
     }
 
     /// Build a local non-bare repo with one commit on `main` at `dir`.
@@ -1095,7 +1121,7 @@ mod tests {
 
     #[tokio::test]
     async fn real_git_push_creates_repo_and_lands_ref() {
-        let (addr, tmp, tok) = serve_with_push(true).await;
+        let (addr, tmp, tok, _db) = serve_with_push(true).await;
         let work = tmp.path().join("work");
         local_repo_with_commit(&work).await;
 
@@ -1119,7 +1145,7 @@ mod tests {
 
     #[tokio::test]
     async fn real_git_push_bad_credentials_is_rejected() {
-        let (addr, tmp, _tok) = serve_with_push(true).await;
+        let (addr, tmp, _tok, _db) = serve_with_push(true).await;
         let work = tmp.path().join("work");
         local_repo_with_commit(&work).await;
 
@@ -1134,7 +1160,7 @@ mod tests {
 
     #[tokio::test]
     async fn real_git_push_then_clone_roundtrip() {
-        let (addr, tmp, tok) = serve_with_push(true).await;
+        let (addr, tmp, tok, _db) = serve_with_push(true).await;
         let work = tmp.path().join("work");
         local_repo_with_commit(&work).await;
         let out = push_to(addr, &work, &format!("demo:{tok}"), "/demo/round.git").await;
@@ -1154,5 +1180,71 @@ mod tests {
         );
         let content = std::fs::read_to_string(dest.join("hello.txt")).unwrap();
         assert_eq!(content, "hi from push\n");
+    }
+
+    #[tokio::test]
+    async fn write_collaborator_clones_and_pushes_a_private_repo_over_http() {
+        let (addr, tmp, _demo_tok, db) = serve_with_push(false).await;
+        let alice = db.create_user("alice", "a@e.co", "p").await.unwrap();
+        let bob = db.create_user("bob", "b@e.co", "p").await.unwrap();
+        let repo = db.create_repo(alice.id, "secret", "private").await.unwrap();
+        Store::new(tmp.path()).ensure_repo_path("alice", "secret").unwrap();
+        let (bob_tok, _) = db.create_token(bob.id, "laptop").await.unwrap();
+        let userinfo = format!("bob:{bob_tok}");
+
+        // A valid token is not access: without a grant the repo is invisible.
+        let dest = tmp.path().join("no-grant");
+        let out = clone_auth(addr, &userinfo, "/alice/secret", &dest).await;
+        assert!(!out.status.success(), "cloned a private repo without a grant");
+
+        db.upsert_collaborator(&repo, bob.id, gitfee_db::Access::Write)
+            .await
+            .unwrap();
+
+        let dest = tmp.path().join("granted");
+        let out = clone_auth(addr, &userinfo, "/alice/secret", &dest).await;
+        assert!(
+            out.status.success(),
+            "clone failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let work = tmp.path().join("work");
+        local_repo_with_commit(&work).await;
+        let out = push_to(addr, &work, &userinfo, "/alice/secret").await;
+        assert!(
+            out.status.success(),
+            "push failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        // Revocation takes effect on the next request, with no restart.
+        db.remove_collaborator(repo.id, bob.id).await.unwrap();
+        let dest = tmp.path().join("revoked");
+        let out = clone_auth(addr, &userinfo, "/alice/secret", &dest).await;
+        assert!(!out.status.success(), "revoked collaborator still cloned");
+    }
+
+    #[tokio::test]
+    async fn read_collaborator_clones_but_cannot_push_over_http() {
+        let (addr, tmp, _demo_tok, db) = serve_with_push(false).await;
+        let alice = db.create_user("alice", "a@e.co", "p").await.unwrap();
+        let bob = db.create_user("bob", "b@e.co", "p").await.unwrap();
+        let repo = db.create_repo(alice.id, "secret", "private").await.unwrap();
+        Store::new(tmp.path()).ensure_repo_path("alice", "secret").unwrap();
+        let (bob_tok, _) = db.create_token(bob.id, "laptop").await.unwrap();
+        let userinfo = format!("bob:{bob_tok}");
+        db.upsert_collaborator(&repo, bob.id, gitfee_db::Access::Read)
+            .await
+            .unwrap();
+
+        let dest = tmp.path().join("reader");
+        let out = clone_auth(addr, &userinfo, "/alice/secret", &dest).await;
+        assert!(out.status.success(), "read collaborator could not clone");
+
+        let work = tmp.path().join("work");
+        local_repo_with_commit(&work).await;
+        let out = push_to(addr, &work, &userinfo, "/alice/secret").await;
+        assert!(!out.status.success(), "read collaborator pushed");
     }
 }

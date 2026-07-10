@@ -2,6 +2,7 @@
 //! binaries against a live `serve_on` instance to exercise auth, ownership,
 //! push-create, and full-duplex streaming end to end.
 
+use gitfee_db::Access;
 use gitfee_db::Db;
 use gitfee_git::Store;
 use gitfee_ssh::{SshConfig, SshContext, serve_on};
@@ -415,4 +416,105 @@ async fn private_repo_is_not_clonable_by_a_stranger() {
         "owner could not clone their own repo: {}",
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn write_collaborator_clones_and_pushes_a_private_repo_over_ssh() {
+    let fx = serve_fixture().await;
+    let keys = tempfile::TempDir::new().unwrap();
+    let work = tempfile::TempDir::new().unwrap();
+
+    let (bob_key, bob_pub) = gen_keypair(keys.path(), "bob");
+    let bob = fx.db.create_user("bob", "b@e.co", "p").await.unwrap();
+    fx.db.add_key(bob.id, "laptop", &bob_pub).await.unwrap();
+
+    let url = format!("ssh://git@127.0.0.1:{}/alice/vault.git", fx.port);
+
+    // A registered key is authentication, not authorization.
+    let dest = work.path().join("no-grant");
+    let out = git(None, &bob_key, fx.port, &["clone", &url, dest.to_str().unwrap()]).await;
+    assert!(!out.status.success(), "cloned a private repo without a grant");
+
+    let alice = fx.db.find_user_by_name("alice").await.unwrap().unwrap();
+    let (vault, _) = fx
+        .db
+        .find_repo_visible_to("alice", "vault", Some(alice.id))
+        .await
+        .unwrap()
+        .unwrap();
+    fx.db
+        .upsert_collaborator(&vault, bob.id, Access::Write)
+        .await
+        .unwrap();
+
+    let dest = work.path().join("granted");
+    let out = git(None, &bob_key, fx.port, &["clone", &url, dest.to_str().unwrap()]).await;
+    assert!(
+        out.status.success(),
+        "clone failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    std::fs::write(dest.join("added.txt"), b"from bob\n").unwrap();
+    assert!(git(Some(&dest), &bob_key, fx.port, &["add", "."]).await.status.success());
+    let out = git(
+        Some(&dest),
+        &bob_key,
+        fx.port,
+        &["-c", "user.name=B", "-c", "user.email=b@e.co", "commit", "-m", "bob"],
+    )
+    .await;
+    assert!(out.status.success());
+    let out = git(Some(&dest), &bob_key, fx.port, &["push", "origin", "main"]).await;
+    assert!(
+        out.status.success(),
+        "push failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    fx.db.remove_collaborator(vault.id, bob.id).await.unwrap();
+    let dest = work.path().join("revoked");
+    let out = git(None, &bob_key, fx.port, &["clone", &url, dest.to_str().unwrap()]).await;
+    assert!(!out.status.success(), "revoked collaborator still cloned");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn read_collaborator_clones_but_cannot_push_over_ssh() {
+    let fx = serve_fixture().await;
+    let keys = tempfile::TempDir::new().unwrap();
+    let work = tempfile::TempDir::new().unwrap();
+
+    let (bob_key, bob_pub) = gen_keypair(keys.path(), "bob");
+    let bob = fx.db.create_user("bob", "b@e.co", "p").await.unwrap();
+    fx.db.add_key(bob.id, "laptop", &bob_pub).await.unwrap();
+
+    let alice = fx.db.find_user_by_name("alice").await.unwrap().unwrap();
+    let (vault, _) = fx
+        .db
+        .find_repo_visible_to("alice", "vault", Some(alice.id))
+        .await
+        .unwrap()
+        .unwrap();
+    fx.db
+        .upsert_collaborator(&vault, bob.id, Access::Read)
+        .await
+        .unwrap();
+
+    let url = format!("ssh://git@127.0.0.1:{}/alice/vault.git", fx.port);
+    let dest = work.path().join("reader");
+    let out = git(None, &bob_key, fx.port, &["clone", &url, dest.to_str().unwrap()]).await;
+    assert!(out.status.success(), "read collaborator could not clone");
+
+    std::fs::write(dest.join("added.txt"), b"from bob\n").unwrap();
+    assert!(git(Some(&dest), &bob_key, fx.port, &["add", "."]).await.status.success());
+    let out = git(
+        Some(&dest),
+        &bob_key,
+        fx.port,
+        &["-c", "user.name=B", "-c", "user.email=b@e.co", "commit", "-m", "bob"],
+    )
+    .await;
+    assert!(out.status.success());
+    let out = git(Some(&dest), &bob_key, fx.port, &["push", "origin", "main"]).await;
+    assert!(!out.status.success(), "read collaborator pushed over ssh");
 }
