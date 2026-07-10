@@ -1,0 +1,16 @@
+Next Up: repo transfer + Access::Owner
+
+Transfer moves data/repos/<owner>/<repo>.git on disk, so it needs its own
+slice: rollback on a failed move, and a decision about in-flight pushes.
+That is also when Access::Owner earns its keep — delete and transfer are the
+first operations an admin collaborator must not be able to perform.
+
+Loose ends:
+- Store::list_repos (gitfee-git) is dead production code now, prune it
+- the web proxy routes turn a gated 404 into []/200, decide if that's ok
+  (listCollaborators swallows any non-ok, so a non-admin sees [] not 403)
+- repo.rs: the rebind comment sits above the wrong test
+- collab.rs: corrupt_role_grants_nothing binds a raw ? without rebind(). Only
+  runs on sqlite so it works, but it's the one site that would break if copied
+- (browse)/layout.tsx fetches the repo summary that the pages under it fetch
+  again; the outer [owner]/[repo]/layout.tsx already fetches it a third time
