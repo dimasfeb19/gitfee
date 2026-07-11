@@ -7,10 +7,18 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router, routing::{get, put}};
 use gitfee_db::{Access, Db, SessionStore};
-use gitfee_git::{BlobContent, CommitDetail, CommitInfo, GitError, RepoRef, Store, TreeEntry};
-use serde::Deserialize;
+use gitfee_git::{BlobContent, CommitDetail, CommitInfo, GitError, Store, TreeEntry};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::sync::Arc;
+
+/// The listing shape the web app reads. Owner and name live in the database,
+/// so the DTO does too.
+#[derive(Serialize)]
+struct RepoRef {
+    owner: String,
+    name: String,
+}
 
 #[derive(Clone)]
 pub struct AppState {
@@ -66,13 +74,16 @@ async fn list_repos(State(state): State<AppState>, OptionalUser(viewer): Optiona
 }
 
 async fn repo_summary(State(state): State<AppState>, ReadableRepo { repo, access }: ReadableRepo) -> Response {
-    match state.store.open(&repo.owner, &repo.name).and_then(|r| r.summary()) {
+    match state.store.open(repo.id).and_then(|r| r.summary()) {
         Ok(s) => {
             let mut body = match serde_json::to_value(s) {
                 Ok(v) => v,
                 Err(_) => return commit_error(StatusCode::INTERNAL_SERVER_ERROR, "internal"),
             };
             if let Some(obj) = body.as_object_mut() {
+                // The git layer no longer knows these; the row does.
+                obj.insert("owner".into(), json!(repo.owner));
+                obj.insert("name".into(), json!(repo.name));
                 obj.insert("viewer_access".into(), json!(access.as_role_str()));
             }
             (StatusCode::OK, Json(body)).into_response()
@@ -98,7 +109,7 @@ async fn create_repo(
         Ok(r) => r,
         Err(e) => return db_error_response(&e),
     };
-    if state.store.ensure_repo_path(&repo.owner, &repo.name).is_err() {
+    if state.store.ensure_repo_path(repo.id).is_err() {
         // roll back the row so a failed disk init leaves no orphan repo
         let _ = state.db.delete_repo(repo.id).await;
         return commit_error(StatusCode::INTERNAL_SERVER_ERROR, "internal");
@@ -111,7 +122,7 @@ async fn tree_root(
     ReadableRepo { repo, .. }: ReadableRepo,
     Path((_, _, r#ref)): Path<(String, String, String)>,
 ) -> Result<Json<Vec<TreeEntry>>, ApiError> {
-    let r = state.store.open(&repo.owner, &repo.name)?;
+    let r = state.store.open(repo.id)?;
     Ok(Json(r.tree(&r#ref, "")?))
 }
 
@@ -120,7 +131,7 @@ async fn tree_path(
     ReadableRepo { repo, .. }: ReadableRepo,
     Path((_, _, r#ref, path)): Path<(String, String, String, String)>,
 ) -> Result<Json<Vec<TreeEntry>>, ApiError> {
-    let r = state.store.open(&repo.owner, &repo.name)?;
+    let r = state.store.open(repo.id)?;
     Ok(Json(r.tree(&r#ref, &path)?))
 }
 
@@ -129,7 +140,7 @@ async fn blob(
     ReadableRepo { repo, .. }: ReadableRepo,
     Path((_, _, r#ref, path)): Path<(String, String, String, String)>,
 ) -> Result<Json<BlobContent>, ApiError> {
-    let r = state.store.open(&repo.owner, &repo.name)?;
+    let r = state.store.open(repo.id)?;
     Ok(Json(r.blob(&r#ref, &path)?))
 }
 
@@ -139,7 +150,7 @@ async fn commits(
     Path((_, _, r#ref)): Path<(String, String, String)>,
     Query(p): Query<Pagination>,
 ) -> Result<Json<Vec<CommitInfo>>, ApiError> {
-    let r = state.store.open(&repo.owner, &repo.name)?;
+    let r = state.store.open(repo.id)?;
     let per_page = p.per_page.clamp(1, 100);
     Ok(Json(r.commits(&r#ref, p.page.max(1), per_page)?))
 }
@@ -149,7 +160,7 @@ async fn commit_detail(
     ReadableRepo { repo, .. }: ReadableRepo,
     Path((_, _, sha)): Path<(String, String, String)>,
 ) -> Result<Json<CommitDetail>, ApiError> {
-    let r = state.store.open(&repo.owner, &repo.name)?;
+    let r = state.store.open(repo.id)?;
     Ok(Json(r.commit_detail(&sha)?))
 }
 
@@ -184,7 +195,7 @@ async fn put_contents(
     if access < Access::Write {
         return commit_error(StatusCode::FORBIDDEN, "forbidden");
     }
-    let opened = match state.store.open(&repo_row.owner, &repo_row.name) {
+    let opened = match state.store.open(repo_row.id) {
         Ok(r) => r,
         Err(_) => return commit_error(StatusCode::NOT_FOUND, "repo_not_found"),
     };
@@ -233,16 +244,9 @@ mod tests {
     use http_body_util::BodyExt;
     use tower::ServiceExt;
 
-    fn seed(root: &std::path::Path, owner: &str, name: &str) {
-        let path = root.join(owner).join(format!("{name}.git"));
-        std::fs::create_dir_all(&path).unwrap();
-        git2::Repository::init_bare(&path).unwrap();
-    }
-
-    fn seed_with_commit(root: &std::path::Path, owner: &str, name: &str) {
-        let path = root.join(owner).join(format!("{name}.git"));
-        std::fs::create_dir_all(&path).unwrap();
-        let repo = git2::Repository::init_bare(&path).unwrap();
+    fn seed_with_commit(root: &std::path::Path, repo_id: i64) {
+        let path = Store::new(root).ensure_repo_path(repo_id).unwrap();
+        let repo = git2::Repository::open_bare(&path).unwrap();
         repo.set_head("refs/heads/main").unwrap();
         let sig = git2::Signature::new(
             "T", "t@e.com", &git2::Time::new(1_700_000_000, 0),
@@ -279,8 +283,8 @@ mod tests {
         visibility: &str,
     ) {
         let u = ensure_user(state, owner).await;
-        state.db.create_repo(u.id, name, visibility).await.unwrap();
-        seed_with_commit(root, owner, name);
+        let repo = state.db.create_repo(u.id, name, visibility).await.unwrap();
+        seed_with_commit(root, repo.id);
     }
 
     async fn get_as(app: Router, uri: &str, bearer: Option<&str>) -> StatusCode {
@@ -371,7 +375,7 @@ mod tests {
             StatusCode::OK
         );
         // A repo with no row is unreadable even though it sits on disk.
-        seed_with_commit(tmp.path(), "alice", "orphan");
+        seed_with_commit(tmp.path(), 999);
         assert_eq!(
             get_as(app(), "/api/repos/alice/orphan", None).await,
             StatusCode::NOT_FOUND
@@ -457,10 +461,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn list_repos_reads_only_db_rows() {
+    async fn list_repos_returns_exactly_the_db_rows() {
+        // The endpoint reads state.db.list_repos_visible_to exclusively, so
+        // there is no path by which an on-disk-only repo could appear here;
+        // this only pins down that the response mirrors the db rows.
         let tmp = tempfile::TempDir::new().unwrap();
-        // a bare repo on disk with no DB row must NOT be listed
-        seed(tmp.path(), "ghost", "orphan");
         let state = test_app_state(Store::new(tmp.path()), PushConfig::disabled()).await;
         seed_repo(&state, tmp.path(), "alice", "beta", "public").await;
 
@@ -474,7 +479,8 @@ mod tests {
     #[tokio::test]
     async fn summary_requires_db_row() {
         let tmp = tempfile::TempDir::new().unwrap();
-        seed_with_commit(tmp.path(), "alice", "beta");
+        // the first repo the fresh in-memory db creates below gets id 1
+        seed_with_commit(tmp.path(), 1);
         let state = test_app_state(Store::new(tmp.path()), PushConfig::disabled()).await;
         // on disk but no DB row -> 404
         let (s, _) = get(router(state.clone()), "/api/repos/alice/beta").await;
@@ -485,6 +491,11 @@ mod tests {
         let (s, j) = get(router(state), "/api/repos/alice/beta").await;
         assert_eq!(s, StatusCode::OK);
         assert_eq!(j["default_branch"], "main");
+        // owner/name come from the db row, hand-inserted alongside the git
+        // layer's summary(); nothing else in this response would catch their
+        // loss, so pin them down explicitly.
+        assert_eq!(j["owner"], "alice");
+        assert_eq!(j["name"], "beta");
     }
 
     #[tokio::test]
@@ -499,7 +510,7 @@ mod tests {
         assert_eq!(j["owner"], "alice");
         assert_eq!(j["name"], "beta");
         assert!(state.db.find_repo_visible_to("alice", "beta", None).await.unwrap().is_some());
-        assert!(state.store.open("alice", "beta").is_ok());
+        assert!(state.store.open(1).is_ok());
 
         // second create of the same name -> 409
         let (s, _) = post_json(router(state.clone()), "/api/repos", Some(&token), serde_json::json!({"name":"beta"})).await;
@@ -556,7 +567,7 @@ mod tests {
     #[tokio::test]
     async fn put_contents_requires_auth() {
         let tmp = tempfile::TempDir::new().unwrap();
-        seed_with_commit(tmp.path(), "alice", "beta");
+        seed_with_commit(tmp.path(), 1); // owner_state below creates alice/beta as repo id 1
         let (state, _token) = owner_state(tmp.path()).await;
         let uri = "/api/repos/alice/beta/contents/main/new.txt";
         let body = serde_json::json!({ "message": "m", "content": "hi\n" });
@@ -567,7 +578,7 @@ mod tests {
     #[tokio::test]
     async fn put_contents_forbidden_for_non_owner() {
         let tmp = tempfile::TempDir::new().unwrap();
-        seed_with_commit(tmp.path(), "alice", "beta");
+        seed_with_commit(tmp.path(), 1); // owner_state below creates alice/beta as repo id 1
         let (state, _alice_token) = owner_state(tmp.path()).await;
         // bob is a valid session but does not own alice/beta
         let bob = state.db.create_user("bob", "b@e.co", "p").await.unwrap();
@@ -611,7 +622,7 @@ mod tests {
     #[tokio::test]
     async fn put_contents_owner_creates_then_conflicts() {
         let tmp = tempfile::TempDir::new().unwrap();
-        seed_with_commit(tmp.path(), "alice", "beta");
+        seed_with_commit(tmp.path(), 1); // owner_state below creates alice/beta as repo id 1
         let (state, token) = owner_state(tmp.path()).await;
         let create = serde_json::json!({ "message": "add", "content": "hi\n" });
         assert_eq!(
@@ -619,7 +630,7 @@ mod tests {
             StatusCode::CREATED
         );
         // the commit is attributed to the session user, not a shared web author
-        let git = git2::Repository::open_bare(tmp.path().join("alice").join("beta.git")).unwrap();
+        let git = git2::Repository::open_bare(Store::new(tmp.path()).path_for(1)).unwrap();
         let head = git.head().unwrap().peel_to_commit().unwrap();
         assert_eq!(head.author().name().unwrap(), "alice");
         assert_eq!(head.author().email().unwrap(), "a@e.co");

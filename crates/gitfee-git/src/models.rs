@@ -1,15 +1,7 @@
 use serde::Serialize;
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct RepoRef {
-    pub owner: String,
-    pub name: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct RepoSummary {
-    pub owner: String,
-    pub name: String,
     pub default_branch: Option<String>,
     pub branches: Vec<String>,
     pub tags: Vec<String>,

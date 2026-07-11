@@ -133,7 +133,7 @@ async fn authorize_read(
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
     match found {
         Some((r, access)) if access >= Access::Read => {
-            state.store.repo_path(&r.owner, &r.name).map_err(map_path_err)
+            state.store.repo_path(r.id).map_err(map_path_err)
         }
         _ if viewer.is_none() => Err(unauthorized()),
         _ => Err(StatusCode::NOT_FOUND.into_response()),
@@ -162,10 +162,7 @@ async fn authorize_push(
             if access < Access::Write {
                 return Err(StatusCode::FORBIDDEN.into_response());
             }
-            state
-                .store
-                .repo_path(&repo.owner, &repo.name)
-                .map_err(map_path_err)
+            state.store.repo_path(repo.id).map_err(map_path_err)
         }
         Ok(None) => {
             if !state.push.create {
@@ -183,17 +180,14 @@ async fn authorize_push(
                     // created concurrently between the find and the insert; re-resolve
                     match state.db.find_repo_visible_to(owner, name, Some(user.id)).await {
                         Ok(Some((r, access))) if access >= Access::Write => {
-                            return state
-                                .store
-                                .repo_path(&r.owner, &r.name)
-                                .map_err(map_path_err);
+                            return state.store.repo_path(r.id).map_err(map_path_err);
                         }
                         _ => return Err(StatusCode::FORBIDDEN.into_response()),
                     }
                 }
                 Err(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR.into_response()),
             };
-            match state.store.ensure_repo_path(&repo.owner, &repo.name) {
+            match state.store.ensure_repo_path(repo.id) {
                 Ok(p) => Ok(p),
                 Err(_) => {
                     let _ = state.db.delete_repo(repo.id).await;
@@ -416,11 +410,10 @@ mod tests {
         }
     }
 
-    /// Seed a bare repo with one commit on `main` containing README.md ("# hi\n").
-    fn seed(root: &std::path::Path, owner: &str, name: &str) {
-        let path = root.join(owner).join(format!("{name}.git"));
-        std::fs::create_dir_all(&path).unwrap();
-        let repo = git2::Repository::init_bare(&path).unwrap();
+    /// Seed repo `repo_id` with one commit on `main` containing README.md ("# hi\n").
+    fn seed(root: &std::path::Path, repo_id: i64) {
+        let path = Store::new(root).ensure_repo_path(repo_id).unwrap();
+        let repo = git2::Repository::open_bare(&path).unwrap();
         repo.set_head("refs/heads/main").unwrap();
         let sig = git2::Signature::new("T", "t@e.com", &git2::Time::new(1_700_000_000, 0)).unwrap();
         let readme = repo.blob(b"# hi\n").unwrap();
@@ -433,14 +426,14 @@ mod tests {
     }
 
     async fn app_with_seed(tmp: &tempfile::TempDir) -> axum::Router {
-        seed(tmp.path(), "demo", "hello");
         let state = test_app_state(Store::new(tmp.path()), PushConfig::disabled()).await;
         let demo = state.db.create_user("demo", "demo@e.co", "p").await.unwrap();
-        state
+        let hello = state
             .db
             .create_repo(demo.id, "hello", "public")
             .await
             .unwrap();
+        seed(tmp.path(), hello.id);
         crate::handlers::router(state)
     }
 
@@ -449,18 +442,18 @@ mod tests {
     async fn read_fixture(tmp: &tempfile::TempDir) -> (axum::Router, String, String) {
         let state = test_app_state(Store::new(tmp.path()), PushConfig::disabled()).await;
         let alice = state.db.create_user("alice", "a@e.co", "p").await.unwrap();
-        state
+        let secret = state
             .db
             .create_repo(alice.id, "secret", "private")
             .await
             .unwrap();
-        state
+        let open = state
             .db
             .create_repo(alice.id, "open", "public")
             .await
             .unwrap();
-        seed(tmp.path(), "alice", "secret");
-        seed(tmp.path(), "alice", "open");
+        seed(tmp.path(), secret.id);
+        seed(tmp.path(), open.id);
         let (alice_pat, _) = state.db.create_token(alice.id, "dev").await.unwrap();
         let bob = state.db.create_user("bob", "b@e.co", "p").await.unwrap();
         let (bob_pat, _) = state.db.create_token(bob.id, "dev").await.unwrap();
@@ -489,12 +482,12 @@ mod tests {
             .create_user("demo", "demo@e.co", "p")
             .await
             .unwrap();
-        state
+        let hello = state
             .db
             .create_repo(demo.id, "hello", "public")
             .await
             .unwrap();
-        seed(tmp.path(), "demo", "hello");
+        seed(tmp.path(), hello.id);
         let (demo_tok, _) = state.db.create_token(demo.id, "dev").await.unwrap();
         let mallory = state
             .db
@@ -764,12 +757,12 @@ mod tests {
         // alice owns a private "secret"; bob is a stranger with a PAT; push-create ON.
         let state = test_app_state(Store::new(tmp.path()), PushConfig { create: true }).await;
         let alice = state.db.create_user("alice", "a@e.co", "p").await.unwrap();
-        state
+        let secret = state
             .db
             .create_repo(alice.id, "secret", "private")
             .await
             .unwrap();
-        seed(tmp.path(), "alice", "secret");
+        seed(tmp.path(), secret.id);
         let bob = state.db.create_user("bob", "b@e.co", "p").await.unwrap();
         let (bob_tok, _) = state.db.create_token(bob.id, "dev").await.unwrap();
         let app = crate::handlers::router(state);
@@ -901,14 +894,14 @@ mod tests {
 
     async fn serve_seeded() -> (std::net::SocketAddr, tempfile::TempDir) {
         let tmp = tempfile::TempDir::new().unwrap();
-        seed(tmp.path(), "demo", "hello");
         let state = test_app_state(Store::new(tmp.path()), PushConfig::disabled()).await;
         let demo = state.db.create_user("demo", "demo@e.co", "p").await.unwrap();
-        state
+        let hello = state
             .db
             .create_repo(demo.id, "hello", "public")
             .await
             .unwrap();
+        seed(tmp.path(), hello.id);
         let app = crate::handlers::router(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1121,7 +1114,7 @@ mod tests {
 
     #[tokio::test]
     async fn real_git_push_creates_repo_and_lands_ref() {
-        let (addr, tmp, tok, _db) = serve_with_push(true).await;
+        let (addr, tmp, tok, db) = serve_with_push(true).await;
         let work = tmp.path().join("work");
         local_repo_with_commit(&work).await;
 
@@ -1132,8 +1125,14 @@ mod tests {
             String::from_utf8_lossy(&out.stderr)
         );
 
-        // Ref landed in the auto-created bare repo.
-        let bare = tmp.path().join("demo").join("new.git");
+        // Ref landed in the auto-created bare repo, which the row now names by id.
+        let row = db
+            .find_repo_visible_to("demo", "new", None)
+            .await
+            .unwrap()
+            .unwrap()
+            .0;
+        let bare = Store::new(tmp.path()).path_for(row.id);
         let repo = git2::Repository::open_bare(&bare).unwrap();
         let commit = repo
             .find_reference("refs/heads/main")
@@ -1145,7 +1144,7 @@ mod tests {
 
     #[tokio::test]
     async fn real_git_push_bad_credentials_is_rejected() {
-        let (addr, tmp, _tok, _db) = serve_with_push(true).await;
+        let (addr, tmp, _tok, db) = serve_with_push(true).await;
         let work = tmp.path().join("work");
         local_repo_with_commit(&work).await;
 
@@ -1154,8 +1153,10 @@ mod tests {
             !out.status.success(),
             "push should have failed on bad creds"
         );
-        // Auth is checked before create, so no repo was made.
-        assert!(!tmp.path().join("demo").join("new.git").exists());
+        // Auth is checked before create, so no repo was made: no row, and nothing
+        // on disk at id 1 — the id the create would have taken in this empty db.
+        assert!(db.find_repo_visible_to("demo", "new", None).await.unwrap().is_none());
+        assert!(!Store::new(tmp.path()).path_for(1).exists());
     }
 
     #[tokio::test]
@@ -1188,7 +1189,7 @@ mod tests {
         let alice = db.create_user("alice", "a@e.co", "p").await.unwrap();
         let bob = db.create_user("bob", "b@e.co", "p").await.unwrap();
         let repo = db.create_repo(alice.id, "secret", "private").await.unwrap();
-        Store::new(tmp.path()).ensure_repo_path("alice", "secret").unwrap();
+        Store::new(tmp.path()).ensure_repo_path(repo.id).unwrap();
         let (bob_tok, _) = db.create_token(bob.id, "laptop").await.unwrap();
         let userinfo = format!("bob:{bob_tok}");
 
@@ -1231,7 +1232,7 @@ mod tests {
         let alice = db.create_user("alice", "a@e.co", "p").await.unwrap();
         let bob = db.create_user("bob", "b@e.co", "p").await.unwrap();
         let repo = db.create_repo(alice.id, "secret", "private").await.unwrap();
-        Store::new(tmp.path()).ensure_repo_path("alice", "secret").unwrap();
+        Store::new(tmp.path()).ensure_repo_path(repo.id).unwrap();
         let (bob_tok, _) = db.create_token(bob.id, "laptop").await.unwrap();
         let userinfo = format!("bob:{bob_tok}");
         db.upsert_collaborator(&repo, bob.id, gitfee_db::Access::Read)

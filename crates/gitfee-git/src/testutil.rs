@@ -1,10 +1,15 @@
 //! Test-only helpers for building fixture repositories on disk.
 #![cfg(test)]
 
+use crate::store::Store;
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
-/// A bare repo built inside a temp root laid out as `<root>/<owner>/<name>.git`.
+/// The id `FixtureRepo::simple()` seeds. Tests that want a *missing* repo can
+/// use any other id.
+const FIXTURE_ID: i64 = 1;
+
+/// A bare repo built inside a temp root at the shard path for `FIXTURE_ID`.
 pub struct FixtureRepo {
     /// Kept alive so the temp dir isn't deleted for the fixture's lifetime (RAII guard).
     _tmp: TempDir,
@@ -12,16 +17,14 @@ pub struct FixtureRepo {
 }
 
 impl FixtureRepo {
-    /// Create `<root>/<owner>/<name>.git` as a bare repo with one commit on `main`
-    /// containing `README.md` ("# hello") and `src/main.rs` ("fn main() {}").
-    pub fn simple(owner: &str, name: &str) -> Self {
+    /// Seed repo id 1 as a bare repo with one commit on `main` containing
+    /// `README.md` ("# hello") and `src/main.rs` ("fn main() {}").
+    pub fn simple() -> Self {
         let tmp = TempDir::new().unwrap();
         let root = tmp.path().to_path_buf();
-        let repo_path = root.join(owner).join(format!("{name}.git"));
-        std::fs::create_dir_all(&repo_path).unwrap();
+        let repo_path = Store::new(&root).ensure_repo_path(FIXTURE_ID).unwrap();
 
-        let repo = git2::Repository::init_bare(&repo_path).unwrap();
-        // Ensure HEAD points at main.
+        let repo = git2::Repository::open_bare(&repo_path).unwrap();
         repo.set_head("refs/heads/main").unwrap();
 
         let sig = git2::Signature::new(
@@ -59,5 +62,9 @@ impl FixtureRepo {
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    pub fn id(&self) -> i64 {
+        FIXTURE_ID
     }
 }

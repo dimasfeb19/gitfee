@@ -9,8 +9,6 @@ pub const MAX_BLOB_BYTES: u64 = 1_000_000;
 
 pub struct Repo {
     pub(crate) inner: git2::Repository,
-    pub(crate) owner: String,
-    pub(crate) name: String,
 }
 
 impl Repo {
@@ -36,8 +34,6 @@ impl Repo {
         tags.sort();
 
         Ok(RepoSummary {
-            owner: self.owner.clone(),
-            name: self.name.clone(),
             default_branch,
             branches,
             tags,
@@ -403,11 +399,9 @@ mod tests {
 
     #[test]
     fn summary_reports_default_branch() {
-        let fx = FixtureRepo::simple("alice", "beta");
-        let repo = Store::new(fx.root()).open("alice", "beta").unwrap();
+        let fx = FixtureRepo::simple();
+        let repo = Store::new(fx.root()).open(fx.id()).unwrap();
         let s = repo.summary().unwrap();
-        assert_eq!(s.owner, "alice");
-        assert_eq!(s.name, "beta");
         assert_eq!(s.default_branch.as_deref(), Some("main"));
         assert_eq!(s.branches, vec!["main".to_string()]);
         assert!(s.tags.is_empty());
@@ -417,8 +411,8 @@ mod tests {
 
     #[test]
     fn tree_lists_root_dirs_first() {
-        let fx = FixtureRepo::simple("alice", "beta");
-        let repo = Store::new(fx.root()).open("alice", "beta").unwrap();
+        let fx = FixtureRepo::simple();
+        let repo = Store::new(fx.root()).open(fx.id()).unwrap();
         let entries = repo.tree("main", "").unwrap();
         let names: Vec<_> = entries.iter().map(|e| (e.name.as_str(), &e.kind)).collect();
         assert_eq!(
@@ -431,8 +425,8 @@ mod tests {
 
     #[test]
     fn tree_lists_subdir() {
-        let fx = FixtureRepo::simple("alice", "beta");
-        let repo = Store::new(fx.root()).open("alice", "beta").unwrap();
+        let fx = FixtureRepo::simple();
+        let repo = Store::new(fx.root()).open(fx.id()).unwrap();
         let entries = repo.tree("main", "src").unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].name, "main.rs");
@@ -441,22 +435,22 @@ mod tests {
 
     #[test]
     fn tree_unknown_ref_is_ref_not_found() {
-        let fx = FixtureRepo::simple("alice", "beta");
-        let repo = Store::new(fx.root()).open("alice", "beta").unwrap();
+        let fx = FixtureRepo::simple();
+        let repo = Store::new(fx.root()).open(fx.id()).unwrap();
         assert!(matches!(repo.tree("nope", ""), Err(crate::GitError::RefNotFound)));
     }
 
     #[test]
     fn tree_unknown_path_is_path_not_found() {
-        let fx = FixtureRepo::simple("alice", "beta");
-        let repo = Store::new(fx.root()).open("alice", "beta").unwrap();
+        let fx = FixtureRepo::simple();
+        let repo = Store::new(fx.root()).open(fx.id()).unwrap();
         assert!(matches!(repo.tree("main", "nope"), Err(crate::GitError::PathNotFound)));
     }
 
     #[test]
     fn blob_reads_text_file() {
-        let fx = FixtureRepo::simple("alice", "beta");
-        let repo = Store::new(fx.root()).open("alice", "beta").unwrap();
+        let fx = FixtureRepo::simple();
+        let repo = Store::new(fx.root()).open(fx.id()).unwrap();
         let blob = repo.blob("main", "README.md").unwrap();
         assert_eq!(blob.content, "# hello\n");
         assert_eq!(blob.size, 8);
@@ -466,22 +460,22 @@ mod tests {
 
     #[test]
     fn blob_missing_path_is_path_not_found() {
-        let fx = FixtureRepo::simple("alice", "beta");
-        let repo = Store::new(fx.root()).open("alice", "beta").unwrap();
+        let fx = FixtureRepo::simple();
+        let repo = Store::new(fx.root()).open(fx.id()).unwrap();
         assert!(matches!(repo.blob("main", "nope.txt"), Err(crate::GitError::PathNotFound)));
     }
 
     #[test]
     fn blob_on_directory_is_path_not_found() {
-        let fx = FixtureRepo::simple("alice", "beta");
-        let repo = Store::new(fx.root()).open("alice", "beta").unwrap();
+        let fx = FixtureRepo::simple();
+        let repo = Store::new(fx.root()).open(fx.id()).unwrap();
         assert!(matches!(repo.blob("main", "src"), Err(crate::GitError::PathNotFound)));
     }
 
     #[test]
     fn commits_returns_history() {
-        let fx = FixtureRepo::simple("alice", "beta");
-        let repo = Store::new(fx.root()).open("alice", "beta").unwrap();
+        let fx = FixtureRepo::simple();
+        let repo = Store::new(fx.root()).open(fx.id()).unwrap();
         let commits = repo.commits("main", 1, 10).unwrap();
         assert_eq!(commits.len(), 1);
         assert_eq!(commits[0].message, "initial commit");
@@ -494,24 +488,22 @@ mod tests {
 
     #[test]
     fn commits_unknown_ref_is_ref_not_found() {
-        let fx = FixtureRepo::simple("alice", "beta");
-        let repo = Store::new(fx.root()).open("alice", "beta").unwrap();
+        let fx = FixtureRepo::simple();
+        let repo = Store::new(fx.root()).open(fx.id()).unwrap();
         assert!(matches!(repo.commits("nope", 1, 10), Err(crate::GitError::RefNotFound)));
     }
 
-    /// Build a bare repo at `<root>/<owner>/<name>.git` with one commit on `main`
-    /// containing a single file `file_name` whose blob content is `content`.
+    /// Seed repo `repo_id` under `root` with one commit on `main` containing a
+    /// single file `file_name` whose blob content is `content`.
     fn repo_with_single_blob(
         root: &std::path::Path,
-        owner: &str,
-        name: &str,
+        repo_id: i64,
         file_name: &str,
         content: &[u8],
     ) {
-        let repo_path = root.join(owner).join(format!("{name}.git"));
-        std::fs::create_dir_all(&repo_path).unwrap();
+        let repo_path = Store::new(root).ensure_repo_path(repo_id).unwrap();
 
-        let repo = git2::Repository::init_bare(&repo_path).unwrap();
+        let repo = git2::Repository::open_bare(&repo_path).unwrap();
         repo.set_head("refs/heads/main").unwrap();
 
         let sig = git2::Signature::new(
@@ -536,8 +528,8 @@ mod tests {
     #[test]
     fn blob_binary_is_flagged() {
         let tmp = tempfile::TempDir::new().unwrap();
-        repo_with_single_blob(tmp.path(), "alice", "beta", "bin.dat", b"\x00\x01\x02binary");
-        let repo = Store::new(tmp.path()).open("alice", "beta").unwrap();
+        repo_with_single_blob(tmp.path(), 1, "bin.dat", b"\x00\x01\x02binary");
+        let repo = Store::new(tmp.path()).open(1).unwrap();
         let blob = repo.blob("main", "bin.dat").unwrap();
         assert!(blob.is_binary);
         assert!(blob.content.is_empty());
@@ -547,8 +539,8 @@ mod tests {
     fn blob_oversized_is_truncated() {
         let tmp = tempfile::TempDir::new().unwrap();
         let big = vec![b'a'; (super::MAX_BLOB_BYTES as usize) + 1];
-        repo_with_single_blob(tmp.path(), "alice", "beta", "big.txt", &big);
-        let repo = Store::new(tmp.path()).open("alice", "beta").unwrap();
+        repo_with_single_blob(tmp.path(), 1, "big.txt", &big);
+        let repo = Store::new(tmp.path()).open(1).unwrap();
         let blob = repo.blob("main", "big.txt").unwrap();
         assert!(blob.is_truncated);
         assert!(blob.content.is_empty());
@@ -557,25 +549,20 @@ mod tests {
 
     #[test]
     fn blob_includes_its_object_sha() {
-        let fx = FixtureRepo::simple("alice", "beta");
-        let repo = Store::new(fx.root()).open("alice", "beta").unwrap();
+        let fx = FixtureRepo::simple();
+        let repo = Store::new(fx.root()).open(fx.id()).unwrap();
         let b = repo.blob("main", "README.md").unwrap();
         // 40 hex chars for a sha-1 object id, and it round-trips as a real oid.
         assert_eq!(b.sha.len(), 40);
         assert!(git2::Oid::from_str(&b.sha).is_ok());
     }
 
-    /// Build `<root>/<owner>/<name>.git` with two commits on main:
+    /// Seed repo `repo_id` under `root` with two commits on main:
     /// c1 adds README.md; c2 modifies README.md and adds src/main.rs.
     /// Returns (c1_sha, c2_sha).
-    fn repo_with_two_commits(
-        root: &std::path::Path,
-        owner: &str,
-        name: &str,
-    ) -> (String, String) {
-        let repo_path = root.join(owner).join(format!("{name}.git"));
-        std::fs::create_dir_all(&repo_path).unwrap();
-        let repo = git2::Repository::init_bare(&repo_path).unwrap();
+    fn repo_with_two_commits(root: &std::path::Path, repo_id: i64) -> (String, String) {
+        let repo_path = Store::new(root).ensure_repo_path(repo_id).unwrap();
+        let repo = git2::Repository::open_bare(&repo_path).unwrap();
         repo.set_head("refs/heads/main").unwrap();
         let sig =
             git2::Signature::new("Test User", "test@example.com", &git2::Time::new(1_700_000_000, 0))
@@ -611,8 +598,8 @@ mod tests {
     #[test]
     fn commit_detail_root_commit_diffs_against_empty_tree() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let (c1, _c2) = repo_with_two_commits(tmp.path(), "alice", "beta");
-        let repo = Store::new(tmp.path()).open("alice", "beta").unwrap();
+        let (c1, _c2) = repo_with_two_commits(tmp.path(), 1);
+        let repo = Store::new(tmp.path()).open(1).unwrap();
         let d = repo.commit_detail(&c1).unwrap();
         assert_eq!(d.message, "add readme");
         assert!(d.parents.is_empty());
@@ -627,8 +614,8 @@ mod tests {
     #[test]
     fn commit_detail_modify_and_add() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let (c1, c2) = repo_with_two_commits(tmp.path(), "alice", "beta");
-        let repo = Store::new(tmp.path()).open("alice", "beta").unwrap();
+        let (c1, c2) = repo_with_two_commits(tmp.path(), 1);
+        let repo = Store::new(tmp.path()).open(1).unwrap();
         let d = repo.commit_detail(&c2).unwrap();
         assert_eq!(d.parents, vec![c1]);
         let paths: Vec<_> = d.files.iter().map(|f| f.path.as_str()).collect();
@@ -644,8 +631,8 @@ mod tests {
     #[test]
     fn commit_detail_short_sha_and_unknown() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let (_c1, c2) = repo_with_two_commits(tmp.path(), "alice", "beta");
-        let repo = Store::new(tmp.path()).open("alice", "beta").unwrap();
+        let (_c1, c2) = repo_with_two_commits(tmp.path(), 1);
+        let repo = Store::new(tmp.path()).open(1).unwrap();
         // short sha resolves
         assert!(repo.commit_detail(&c2[..8]).is_ok());
         // unknown sha
@@ -661,8 +648,8 @@ mod tests {
 
     #[test]
     fn commit_file_updates_existing_file() {
-        let fx = FixtureRepo::simple("alice", "beta");
-        let repo = Store::new(fx.root()).open("alice", "beta").unwrap();
+        let fx = FixtureRepo::simple();
+        let repo = Store::new(fx.root()).open(fx.id()).unwrap();
         let base = head_tree_blob(&repo, "README.md");
         let sha = repo
             .commit_file("main", "README.md", Some("README.md"), b"# changed\n", Some(&base), "update readme", "T", "t@e")
@@ -673,40 +660,40 @@ mod tests {
 
     #[test]
     fn commit_file_creates_new_nested_file() {
-        let fx = FixtureRepo::simple("alice", "beta");
-        let repo = Store::new(fx.root()).open("alice", "beta").unwrap();
+        let fx = FixtureRepo::simple();
+        let repo = Store::new(fx.root()).open(fx.id()).unwrap();
         repo.commit_file("main", "docs/guide.md", None, b"hi\n", None, "add guide", "T", "t@e").unwrap();
         assert_eq!(repo.blob("main", "docs/guide.md").unwrap().content, "hi\n");
     }
 
     #[test]
     fn commit_file_new_over_existing_path_conflicts() {
-        let fx = FixtureRepo::simple("alice", "beta");
-        let repo = Store::new(fx.root()).open("alice", "beta").unwrap();
+        let fx = FixtureRepo::simple();
+        let repo = Store::new(fx.root()).open(fx.id()).unwrap();
         let r = repo.commit_file("main", "README.md", None, b"x", None, "m", "T", "t@e");
         assert!(matches!(r, Err(crate::GitError::Conflict)));
     }
 
     #[test]
     fn commit_file_edit_with_stale_sha_conflicts() {
-        let fx = FixtureRepo::simple("alice", "beta");
-        let repo = Store::new(fx.root()).open("alice", "beta").unwrap();
+        let fx = FixtureRepo::simple();
+        let repo = Store::new(fx.root()).open(fx.id()).unwrap();
         let r = repo.commit_file("main", "README.md", Some("README.md"), b"x", Some("0000000000000000000000000000000000000000"), "m", "T", "t@e");
         assert!(matches!(r, Err(crate::GitError::Conflict)));
     }
 
     #[test]
     fn commit_file_edit_missing_file_is_not_found() {
-        let fx = FixtureRepo::simple("alice", "beta");
-        let repo = Store::new(fx.root()).open("alice", "beta").unwrap();
+        let fx = FixtureRepo::simple();
+        let repo = Store::new(fx.root()).open(fx.id()).unwrap();
         let r = repo.commit_file("main", "nope.txt", Some("nope.txt"), b"x", Some("0000000000000000000000000000000000000000"), "m", "T", "t@e");
         assert!(matches!(r, Err(crate::GitError::PathNotFound)));
     }
 
     #[test]
     fn commit_file_renames_file() {
-        let fx = FixtureRepo::simple("alice", "beta");
-        let repo = Store::new(fx.root()).open("alice", "beta").unwrap();
+        let fx = FixtureRepo::simple();
+        let repo = Store::new(fx.root()).open(fx.id()).unwrap();
         let base = head_tree_blob(&repo, "src/main.rs");
         repo.commit_file("main", "src/app.rs", Some("src/main.rs"), b"fn main() {}\n", Some(&base), "rename", "T", "t@e").unwrap();
         assert!(repo.blob("main", "src/app.rs").is_ok());
@@ -715,8 +702,8 @@ mod tests {
 
     #[test]
     fn commit_file_rename_onto_existing_conflicts() {
-        let fx = FixtureRepo::simple("alice", "beta");
-        let repo = Store::new(fx.root()).open("alice", "beta").unwrap();
+        let fx = FixtureRepo::simple();
+        let repo = Store::new(fx.root()).open(fx.id()).unwrap();
         let base = repo.blob("main", "src/main.rs").unwrap().sha;
         // renaming src/main.rs onto the existing README.md must not clobber it
         let r = repo.commit_file("main", "README.md", Some("src/main.rs"), b"x", Some(&base), "m", "T", "t@e");
@@ -729,18 +716,17 @@ mod tests {
     fn commit_file_initial_commit_on_empty_branch() {
         // A bare repo with no commits at all: first file creates the initial commit.
         let root = tempfile::TempDir::new().unwrap();
-        let rp = root.path().join("alice").join("empty.git");
-        std::fs::create_dir_all(&rp).unwrap();
-        git2::Repository::init_bare(&rp).unwrap();
-        let repo = Store::new(root.path()).open("alice", "empty").unwrap();
+        let store = Store::new(root.path());
+        store.ensure_repo_path(1).unwrap();
+        let repo = store.open(1).unwrap();
         repo.commit_file("main", "first.txt", None, b"one\n", None, "first", "T", "t@e").unwrap();
         assert_eq!(repo.blob("main", "first.txt").unwrap().content, "one\n");
     }
 
     #[test]
     fn commit_file_rejects_bad_path() {
-        let fx = FixtureRepo::simple("alice", "beta");
-        let repo = Store::new(fx.root()).open("alice", "beta").unwrap();
+        let fx = FixtureRepo::simple();
+        let repo = Store::new(fx.root()).open(fx.id()).unwrap();
         for bad in ["", "/abs.txt", "../esc.txt", "a/../b.txt"] {
             assert!(matches!(
                 repo.commit_file("main", bad, None, b"x", None, "m", "T", "t@e"),
