@@ -1,7 +1,12 @@
 const BASE = process.env.GITFEE_API_URL ?? "http://127.0.0.1:8080";
 
 export type RepoRef = { owner: string; name: string };
-export type CollabRole = "read" | "write" | "admin";
+export type CollabRole = "read" | "write" | "admin" | "owner";
+
+// `viewer_access` is an ordered ladder, so compare it as one. Exact equality
+// against "admin" was only ever correct while admin was the top rung.
+const RANK: Record<CollabRole, number> = { read: 1, write: 2, admin: 3, owner: 4 };
+export const atLeast = (role: CollabRole, min: CollabRole): boolean => RANK[role] >= RANK[min];
 export type RepoSummary = {
   owner: string;
   name: string;

@@ -1,7 +1,7 @@
 import { notFound, redirect } from "next/navigation";
 import type { Metadata } from "next";
 import { currentUser, getSessionToken } from "@/lib/session";
-import { getRepoSummary, listCollaborators } from "@/lib/api";
+import { atLeast, getRepoSummary, listCollaborators } from "@/lib/api";
 import { orNotFound } from "@/lib/not-found";
 import { CollaboratorManager } from "@/components/repo/collaborator-manager";
 
@@ -25,7 +25,7 @@ export default async function CollaboratorsPage({
 
   const token = await getSessionToken();
   const summary = await orNotFound(getRepoSummary(owner, repo, token));
-  if (summary.viewer_access !== "admin") notFound();
+  if (!atLeast(summary.viewer_access, "admin")) notFound();
 
   const collaborators = token ? await listCollaborators(owner, repo, token) : [];
   return (
