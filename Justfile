@@ -123,14 +123,21 @@ seed OWNER="demo" NAME="hello":
     if [ "$code" != "201" ] && [ "$code" != "409" ]; then
         echo "create repo failed (HTTP $code)"; exit 1
     fi
-    repo="data/repos/{{ OWNER }}/{{ NAME }}.git"
-    if git -C "$repo" rev-parse HEAD >/dev/null 2>&1; then echo "$repo already seeded"; exit 0; fi
+    pat="$(curl -sf -X POST "$api/auth/tokens" \
+      -H "authorization: Bearer $token" -H 'content-type: application/json' \
+      -d '{"name":"seed"}' | jq -r .token)"
+    if [ -z "${pat:-}" ] || [ "$pat" = "null" ]; then
+        echo "token creation failed - is the API running?"; exit 1
+    fi
+    clone_url="$api/{{ OWNER }}/{{ NAME }}.git"
+    push_url="$(printf '%s' "$api" | sed "s#://#://x-access-token:$pat@#")/{{ OWNER }}/{{ NAME }}.git"
     tmp="$(mktemp -d)"
-    git clone -q "$repo" "$tmp"
+    git clone -q "$clone_url" "$tmp"
     cd "$tmp"
+    if git rev-parse HEAD >/dev/null 2>&1; then echo "{{ OWNER }}/{{ NAME }} already seeded"; exit 0; fi
     printf '# %s\n\nSeeded demo repo.\n' "{{ NAME }}" > README.md
     git add .
     git -c user.email={{ OWNER }}@gitfee.dev -c user.name={{ OWNER }} commit -q -m "initial commit"
     git branch -M main
-    git push -q origin main
-    echo "seeded $repo (owner {{ OWNER }})"
+    git push -q "$push_url" main
+    echo "seeded {{ OWNER }}/{{ NAME }}"
