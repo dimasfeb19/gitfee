@@ -27,14 +27,19 @@ impl Db {
         user_id: i64,
         role: Access,
     ) -> Result<(), DbError> {
-        let Some(role) = role.as_role_str() else {
-            return Err(DbError::InvalidRole);
-        };
         // The owner is never a row here: that is what makes the owner
         // structurally unremovable and undemotable.
         if user_id == repo.owner_id {
             return Err(DbError::OwnerIsCollaborator);
         }
+        // Owner is derived from repos.owner_id; a row granting it would be a
+        // level the roster was never meant to hand out.
+        if role == Access::Owner {
+            return Err(DbError::InvalidRole);
+        }
+        let Some(role) = role.as_role_str() else {
+            return Err(DbError::InvalidRole);
+        };
         sqlx::query(&rebind(
             "INSERT INTO collaborators (repo_id, user_id, role, created_at) \
              VALUES (?, ?, ?, ?) \
@@ -137,6 +142,21 @@ mod tests {
             db.upsert_collaborator(&repo, bob.id, Access::None).await,
             Err(DbError::InvalidRole)
         ));
+    }
+
+    #[tokio::test]
+    async fn owner_is_not_a_grantable_role() {
+        // Owner is derived from repos.owner_id. A row granting it would be a
+        // level the roster was never meant to hand out.
+        let db = mem_db().await;
+        let alice = db.create_user("alice", "a@e.co", "p").await.unwrap();
+        let bob = db.create_user("bob", "b@e.co", "p").await.unwrap();
+        let repo = db.create_repo(alice.id, "site", "public").await.unwrap();
+        assert!(matches!(
+            db.upsert_collaborator(&repo, bob.id, Access::Owner).await,
+            Err(DbError::InvalidRole)
+        ));
+        assert!(db.list_collaborators(repo.id).await.unwrap().is_empty());
     }
 
     #[tokio::test]

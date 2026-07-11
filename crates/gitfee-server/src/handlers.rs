@@ -753,7 +753,7 @@ mod tests {
         assert_eq!(body["viewer_access"], serde_json::json!("read"));
 
         let (_, body) = get_json_as(router(state.clone()), "/api/repos/alice/open", &owner_session).await;
-        assert_eq!(body["viewer_access"], serde_json::json!("admin"));
+        assert_eq!(body["viewer_access"], serde_json::json!("owner"));
     }
 
     #[tokio::test]

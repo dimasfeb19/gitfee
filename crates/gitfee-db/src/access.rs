@@ -1,23 +1,27 @@
 use crate::repo::Repo;
 
-/// Ordered so that `>= Access::Read` and `>= Access::Write` are the access checks.
+/// Ordered so that `>= Access::Read`, `>= Access::Write`, and `>= Access::Owner`
+/// are the access checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Access {
     None,
     Read,
     Write,
     Admin,
+    Owner,
 }
 
 impl Access {
     /// The value stored in `collaborators.role`. `None` is the absence of a
-    /// grant and therefore has no stored representation.
+    /// grant and `Owner` is derived from `repos.owner_id`, so neither has a
+    /// stored representation — but `Owner` still has a name on the wire.
     pub fn as_role_str(self) -> Option<&'static str> {
         match self {
             Access::None => None,
             Access::Read => Some("read"),
             Access::Write => Some("write"),
             Access::Admin => Some("admin"),
+            Access::Owner => Some("owner"),
         }
     }
 
@@ -37,7 +41,7 @@ impl Access {
 /// this one function.
 pub fn access_level(repo: &Repo, viewer: Option<i64>, collab: Option<Access>) -> Access {
     match viewer {
-        Some(id) if id == repo.owner_id => Access::Admin,
+        Some(id) if id == repo.owner_id => Access::Owner,
         Some(_) => base(repo).max(collab.unwrap_or(Access::None)),
         None => base(repo),
     }
@@ -68,9 +72,9 @@ mod tests {
     }
 
     #[test]
-    fn owner_is_admin_regardless_of_visibility() {
-        assert_eq!(access_level(&repo("public"), Some(7), None), Access::Admin);
-        assert_eq!(access_level(&repo("private"), Some(7), None), Access::Admin);
+    fn owner_is_owner_regardless_of_visibility() {
+        assert_eq!(access_level(&repo("public"), Some(7), None), Access::Owner);
+        assert_eq!(access_level(&repo("private"), Some(7), None), Access::Owner);
     }
 
     #[test]
@@ -134,7 +138,7 @@ mod tests {
     #[test]
     fn owner_outranks_any_row() {
         // Even a stray `read` row for the owner cannot demote them.
-        assert_eq!(access_level(&repo("private"), Some(7), Some(Access::Read)), Access::Admin);
+        assert_eq!(access_level(&repo("private"), Some(7), Some(Access::Read)), Access::Owner);
     }
 
     #[test]
@@ -142,5 +146,37 @@ mod tests {
         // No viewer id means no row could have matched; a grant is meaningless.
         assert_eq!(access_level(&repo("private"), None, Some(Access::Admin)), Access::None);
         assert_eq!(access_level(&repo("public"), None, Some(Access::Admin)), Access::Read);
+    }
+
+    #[test]
+    fn owner_outranks_admin() {
+        assert!(Access::Owner > Access::Admin);
+    }
+
+    #[test]
+    fn the_owner_is_owner_not_admin() {
+        // The whole point: an admin collaborator and the owner must be
+        // distinguishable, or an admin could delete a repo they do not own.
+        assert_eq!(access_level(&repo("public"), Some(7), None), Access::Owner);
+        assert_eq!(access_level(&repo("private"), Some(7), None), Access::Owner);
+        assert_eq!(
+            access_level(&repo("private"), Some(99), Some(Access::Admin)),
+            Access::Admin
+        );
+    }
+
+    #[test]
+    fn owner_is_derivable_but_not_storable() {
+        assert_eq!(Access::Owner.as_role_str(), Some("owner"));
+        // Symmetric with Access::None: it has a name on the wire but no row in
+        // the collaborators table. A grant of "owner" must be unrepresentable.
+        assert_eq!(Access::from_role_str("owner"), None);
+    }
+
+    #[test]
+    fn an_admin_grant_cannot_reach_owner() {
+        // max() must not let a grant climb past the level visibility+grant can
+        // produce. Only owning the repo yields Owner.
+        assert!(access_level(&repo("public"), Some(99), Some(Access::Admin)) < Access::Owner);
     }
 }

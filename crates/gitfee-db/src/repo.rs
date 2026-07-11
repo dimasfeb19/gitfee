@@ -258,7 +258,7 @@ mod tests {
         assert_eq!(r.name, "secret");
 
         let (_, access) = db.find_repo_visible_to("alice", "secret", Some(alice.id)).await.unwrap().unwrap();
-        assert_eq!(access, crate::Access::Admin);
+        assert_eq!(access, crate::Access::Owner);
         let (_, access) = db.find_repo_visible_to("alice", "secret", None).await.unwrap().unwrap();
         assert_eq!(access, crate::Access::None);
     }
