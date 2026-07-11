@@ -7,6 +7,7 @@ mod redis_session;
 mod repo;
 mod session;
 mod token;
+mod transfer;
 mod user;
 
 pub use access::{Access, access_level};
@@ -18,4 +19,5 @@ pub use redis_session::RedisSessions;
 pub use repo::{Repo, RepoRef};
 pub use session::{SessionStore, SqlSessions, build_session_store};
 pub use token::TokenInfo;
+pub use transfer::PendingTransfer;
 pub use user::{User, valid_username};

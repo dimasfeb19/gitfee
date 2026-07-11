@@ -12,6 +12,8 @@ pub enum DbError {
     BadCredentials,
     #[error("name already taken")]
     Conflict,
+    #[error("not found")]
+    NotFound,
     #[error("invalid name")]
     InvalidName,
     #[error("invalid ssh key")]

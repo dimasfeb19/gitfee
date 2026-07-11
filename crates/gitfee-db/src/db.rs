@@ -118,6 +118,12 @@ impl Db {
                  role TEXT NOT NULL, created_at {int} NOT NULL, \
                  PRIMARY KEY (repo_id, user_id))"
             ),
+            format!(
+                "CREATE TABLE IF NOT EXISTS repo_transfers (\
+                 repo_id {int} PRIMARY KEY REFERENCES repos(id) ON DELETE CASCADE, \
+                 to_user_id {int} NOT NULL REFERENCES users(id), \
+                 created_at {int} NOT NULL)"
+            ),
         ];
         for s in stmts {
             sqlx::query(&s).execute(&self.pool).await?;
