@@ -97,3 +97,44 @@ impl FromRequestParts<AppState> for AdminRepo {
         }
     }
 }
+
+/// A repo the viewer owns. Delete and transfer live behind this: they are the
+/// operations an admin collaborator must not be able to perform.
+pub struct OwnerRepo(pub Repo);
+
+fn not_owner() -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        Json(json!({ "error": "forbidden", "message": "only the owner may do this" })),
+    )
+        .into_response()
+}
+
+impl FromRequestParts<AppState> for OwnerRepo {
+    type Rejection = Response;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let AuthUser(user) = AuthUser::from_request_parts(parts, state).await?;
+        let Path(params) = Path::<HashMap<String, String>>::from_request_parts(parts, state)
+            .await
+            .map_err(|_| not_found())?;
+        let (Some(owner), Some(name)) = (params.get("owner"), params.get("repo")) else {
+            return Err(not_found());
+        };
+        let found = state
+            .db
+            .find_repo_visible_to(owner, name, Some(user.id))
+            .await
+            .map_err(|_| internal())?;
+        match found {
+            Some((repo, access)) if access >= Access::Owner => Ok(OwnerRepo(repo)),
+            // Read comes first: someone who cannot read it gets the same answer
+            // as someone asking about a repo that does not exist.
+            Some((_, access)) if access >= Access::Read => Err(not_owner()),
+            _ => Err(not_found()),
+        }
+    }
+}

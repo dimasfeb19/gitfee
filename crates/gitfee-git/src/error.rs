@@ -7,6 +7,7 @@ pub enum GitError {
     PathNotFound,
     InvalidName,
     Conflict,
+    Io(std::io::Error),
     Git(git2::Error),
 }
 
@@ -18,6 +19,7 @@ impl fmt::Display for GitError {
             GitError::PathNotFound => write!(f, "path not found"),
             GitError::InvalidName => write!(f, "invalid name"),
             GitError::Conflict => write!(f, "conflicting change"),
+            GitError::Io(e) => write!(f, "io error: {e}"),
             GitError::Git(e) => write!(f, "git error: {e}"),
         }
     }
@@ -28,5 +30,11 @@ impl std::error::Error for GitError {}
 impl From<git2::Error> for GitError {
     fn from(e: git2::Error) -> Self {
         GitError::Git(e)
+    }
+}
+
+impl From<std::io::Error> for GitError {
+    fn from(e: std::io::Error) -> Self {
+        GitError::Io(e)
     }
 }

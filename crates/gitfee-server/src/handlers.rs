@@ -1,4 +1,4 @@
-use crate::access::ReadableRepo;
+use crate::access::{OwnerRepo, ReadableRepo};
 use crate::auth::{db_error_response, AuthUser, OptionalUser};
 use crate::error::ApiError;
 use crate::git_http::PushConfig;
@@ -32,7 +32,7 @@ pub struct AppState {
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/api/repos", get(list_repos).post(create_repo))
-        .route("/api/repos/{owner}/{repo}", get(repo_summary))
+        .route("/api/repos/{owner}/{repo}", get(repo_summary).delete(delete_repo))
         .route("/api/repos/{owner}/{repo}/tree/{ref}", get(tree_root))
         .route("/api/repos/{owner}/{repo}/tree/{ref}/{*path}", get(tree_path))
         .route("/api/repos/{owner}/{repo}/blob/{ref}/{*path}", get(blob))
@@ -223,6 +223,20 @@ async fn put_contents(
     }
 }
 
+async fn delete_repo(State(state): State<AppState>, OwnerRepo(repo): OwnerRepo) -> Response {
+    if state.db.delete_repo(repo.id).await.is_err() {
+        return commit_error(StatusCode::INTERNAL_SERVER_ERROR, "internal");
+    }
+    // The row is gone, so the repo is already unreachable. If the directory
+    // survives it is an orphan: invisible, and its id is never reused, because
+    // repos.id is an autoincrement. The other order fails far worse - a row
+    // pointing at a directory that no longer exists 500s on every request.
+    if let Err(e) = state.store.remove(repo.id) {
+        eprintln!("gitfee: repo {} row deleted but its directory remains: {e}", repo.id);
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
 #[cfg(test)]
 pub(crate) async fn test_app_state(store: Store, push: PushConfig) -> AppState {
     let db = Arc::new(Db::connect("sqlite::memory:").await.unwrap());
@@ -242,6 +256,7 @@ mod tests {
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
     use http_body_util::BodyExt;
+    use tempfile::TempDir;
     use tower::ServiceExt;
 
     fn seed_with_commit(root: &std::path::Path, repo_id: i64) {
@@ -332,6 +347,28 @@ mod tests {
             serde_json::from_slice(&bytes).unwrap()
         };
         (status, json)
+    }
+
+    async fn delete_repo_req(
+        state: &AppState,
+        owner: &str,
+        repo: &str,
+        token: Option<&str>,
+    ) -> Response {
+        let mut req = Request::builder()
+            .method("DELETE")
+            .uri(format!("/api/repos/{owner}/{repo}"));
+        if let Some(t) = token {
+            req = req.header("authorization", format!("Bearer {t}"));
+        }
+        router(state.clone())
+            .oneshot(req.body(Body::empty()).unwrap())
+            .await
+            .unwrap()
+    }
+
+    async fn body_bytes(res: Response) -> Vec<u8> {
+        res.into_body().collect().await.unwrap().to_bytes().to_vec()
     }
 
     #[tokio::test]
@@ -762,5 +799,68 @@ mod tests {
         let state = test_app_state(Store::new(tmp.path()), PushConfig::disabled()).await;
         let u = state.db.create_user("alice", "a@e.co", "p").await.unwrap();
         assert_eq!(state.db.find_user(u.id).await.unwrap().unwrap().username, "alice");
+    }
+
+    #[tokio::test]
+    async fn only_the_owner_may_delete_a_repo() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_app_state(Store::new(tmp.path()), PushConfig::disabled()).await;
+        let alice = state.db.create_user("alice", "a@e.co", "p").await.unwrap();
+        let bob = state.db.create_user("bob", "b@e.co", "p").await.unwrap();
+        let repo = state.db.create_repo(alice.id, "site", "public").await.unwrap();
+        state.store.ensure_repo_path(repo.id).unwrap();
+
+        // An admin collaborator is the case this whole slice exists for.
+        state.db.upsert_collaborator(&repo, bob.id, Access::Admin).await.unwrap();
+        let bob_tok = state.sessions.create(bob.id, 3600).await.unwrap();
+        let res = delete_repo_req(&state, "alice", "site", Some(&bob_tok)).await;
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        // And it really is still there.
+        assert!(state.db.find_repo_visible_to("alice", "site", Some(alice.id)).await.unwrap().is_some());
+        assert!(state.store.open(repo.id).is_ok());
+
+        let alice_tok = state.sessions.create(alice.id, 3600).await.unwrap();
+        let res = delete_repo_req(&state, "alice", "site", Some(&alice_tok)).await;
+        assert_eq!(res.status(), StatusCode::NO_CONTENT);
+        assert!(state.db.find_repo_visible_to("alice", "site", Some(alice.id)).await.unwrap().is_none());
+        assert!(matches!(state.store.open(repo.id), Err(gitfee_git::GitError::RepoNotFound)));
+    }
+
+    #[tokio::test]
+    async fn deleting_a_private_repo_you_cannot_read_is_404_not_403() {
+        // A 403 would confirm the repo exists. Denial and absence must look the
+        // same to anyone who cannot read it.
+        let tmp = TempDir::new().unwrap();
+        let state = test_app_state(Store::new(tmp.path()), PushConfig::disabled()).await;
+        let alice = state.db.create_user("alice", "a@e.co", "p").await.unwrap();
+        let bob = state.db.create_user("bob", "b@e.co", "p").await.unwrap();
+        let repo = state.db.create_repo(alice.id, "vault", "private").await.unwrap();
+        state.store.ensure_repo_path(repo.id).unwrap();
+
+        let bob_tok = state.sessions.create(bob.id, 3600).await.unwrap();
+        let denied = delete_repo_req(&state, "alice", "vault", Some(&bob_tok)).await;
+        let absent = delete_repo_req(&state, "alice", "ghost", Some(&bob_tok)).await;
+        assert_eq!(denied.status(), StatusCode::NOT_FOUND);
+        assert_eq!(absent.status(), StatusCode::NOT_FOUND);
+        assert_eq!(body_bytes(denied).await, body_bytes(absent).await);
+    }
+
+    #[tokio::test]
+    async fn delete_reaps_collaborator_grants() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_app_state(Store::new(tmp.path()), PushConfig::disabled()).await;
+        let alice = state.db.create_user("alice", "a@e.co", "p").await.unwrap();
+        let bob = state.db.create_user("bob", "b@e.co", "p").await.unwrap();
+        let repo = state.db.create_repo(alice.id, "site", "public").await.unwrap();
+        state.store.ensure_repo_path(repo.id).unwrap();
+        state.db.upsert_collaborator(&repo, bob.id, Access::Write).await.unwrap();
+        assert_eq!(state.db.list_collaborators(repo.id).await.unwrap().len(), 1);
+
+        let alice_tok = state.sessions.create(alice.id, 3600).await.unwrap();
+        let res = delete_repo_req(&state, "alice", "site", Some(&alice_tok)).await;
+        assert_eq!(res.status(), StatusCode::NO_CONTENT);
+        // ON DELETE CASCADE on collaborators.repo_id, which only fires because
+        // Db::connect sets PRAGMA foreign_keys=ON.
+        assert!(state.db.list_collaborators(repo.id).await.unwrap().is_empty());
     }
 }

@@ -58,6 +58,17 @@ impl Store {
         Ok(path)
     }
 
+    /// Remove the repo's directory. Idempotent: a directory that is already
+    /// gone is a success. Delete removes the database row first, so the only
+    /// thing a retry can find is an absence.
+    pub fn remove(&self, repo_id: i64) -> Result<(), GitError> {
+        match std::fs::remove_dir_all(self.path_for(repo_id)) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(GitError::Io(e)),
+        }
+    }
+
     pub fn open(&self, repo_id: i64) -> Result<Repo, GitError> {
         let path = self.repo_path(repo_id)?;
         let inner = git2::Repository::open_bare(&path).map_err(|_| GitError::RepoNotFound)?;
@@ -131,6 +142,20 @@ mod tests {
         assert!(p.ends_with("2.git"));
         let repo = git2::Repository::open_bare(&p).unwrap();
         assert!(repo.is_bare());
+    }
+
+    #[test]
+    fn remove_deletes_the_repo_and_is_idempotent() {
+        let fx = FixtureRepo::simple();
+        let store = Store::new(fx.root());
+        assert!(store.open(fx.id()).is_ok());
+
+        store.remove(fx.id()).unwrap();
+        assert!(matches!(store.open(fx.id()), Err(GitError::RepoNotFound)));
+
+        // Delete removes the database row first, so a retry will find the
+        // directory already gone. That is a success, not an error.
+        store.remove(fx.id()).unwrap();
     }
 
     #[test]
