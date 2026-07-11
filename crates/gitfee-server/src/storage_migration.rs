@@ -20,7 +20,11 @@ pub async fn migrate_to_id_layout(root: &Path, db: &Db, store: &Store) -> std::i
     std::fs::create_dir_all(root)?;
 
     for owner_entry in std::fs::read_dir(root)?.flatten() {
-        if !owner_entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+        // `Path::is_dir` (unlike `DirEntry::file_type`, which is lstat-based)
+        // follows symlinks, so an owner directory that is itself a symlink to
+        // a directory is still treated as one instead of being silently
+        // skipped.
+        if !owner_entry.path().is_dir() {
             continue;
         }
         let owner = owner_entry.file_name().to_string_lossy().to_string();
@@ -28,7 +32,13 @@ pub async fn migrate_to_id_layout(root: &Path, db: &Db, store: &Store) -> std::i
             continue;
         }
         for repo_entry in std::fs::read_dir(owner_entry.path())?.flatten() {
-            if !repo_entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+            // `Path::is_dir` follows symlinks, unlike `DirEntry::file_type`
+            // (lstat-based). A plain file named `x.git` still fails this
+            // check, but a repo an admin relocated to another volume via
+            // `ln -s` is correctly recognized as a directory and migrated
+            // (as the symlink, which `fs::rename` then relocates) instead of
+            // being silently skipped before the database lookup ever runs.
+            if !repo_entry.path().is_dir() {
                 continue;
             }
             let dir = repo_entry.file_name().to_string_lossy().to_string();
@@ -206,6 +216,46 @@ mod tests {
         // that never actually finished migrating anything.
         assert!(root.join("alice").join("site.git").is_dir());
         assert!(!root.join(".gitfee-layout").exists());
+    }
+
+    // `std::os::unix::fs::symlink` does not exist on non-unix targets, and
+    // this project builds and ships on unix (macOS/Linux) only, so the gate
+    // just documents that rather than papering over a portability gap.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn migrates_a_symlinked_repo_and_keeps_it_reachable() {
+        // Regression test: an admin who symlinks a repo to another volume
+        // (a normal way to move a large repo off a full disk, and the shape
+        // of many Docker bind-mount setups) must still end up with a
+        // reachable repo. `DirEntry::file_type` is lstat-based, so it used
+        // to report a symlink-to-directory as *not* a directory, which sent
+        // the inner loop to `continue` before the database lookup even ran:
+        // the repo was silently skipped, and the marker was still written,
+        // permanently short-circuiting every future retry.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path();
+        let elsewhere = tempfile::TempDir::new().unwrap();
+
+        // The real bare repo lives entirely outside the repos root.
+        seed_old_layout(elsewhere.path(), "alice", "big");
+        let real_repo = elsewhere.path().join("alice").join("big.git");
+
+        // The tree the migration actually walks holds only a symlink to it.
+        std::fs::create_dir_all(root.join("alice")).unwrap();
+        std::os::unix::fs::symlink(&real_repo, root.join("alice").join("big.git")).unwrap();
+
+        let db = Arc::new(Db::connect("sqlite::memory:").await.unwrap());
+        let alice = db.create_user("alice", "a@e.co", "p").await.unwrap();
+        let repo = db.create_repo(alice.id, "big", "public").await.unwrap();
+        let store = Store::new(root);
+
+        migrate_to_id_layout(root, &db, &store).await.unwrap();
+
+        // Reachable at its shard path: `fs::rename` relocated the symlink
+        // itself, and both `Store::repo_path`'s `is_dir()` check and
+        // `git2::Repository::open_bare` follow it to the real data.
+        let opened = store.open(repo.id).unwrap();
+        assert!(opened.summary().unwrap().branches.contains(&"main".to_string()));
     }
 
     #[tokio::test]
