@@ -62,7 +62,7 @@ pub async fn authorize(
                 return Err("repository not found".to_string());
             }
             store
-                .repo_path(&repo.owner, &repo.name)
+                .repo_path(repo.id)
                 .map_err(|_| "repository not found".to_string())
         }
         Service::Receive => {
@@ -84,7 +84,7 @@ pub async fn authorize(
                         return Err("you do not own this repository".to_string());
                     }
                     store
-                        .repo_path(&repo.owner, &repo.name)
+                        .repo_path(repo.id)
                         .map_err(|_| "repository not found".to_string())
                 }
                 None => {
@@ -104,7 +104,7 @@ pub async fn authorize(
                             match db.find_repo_visible_to(owner, name, Some(user.id)).await {
                                 Ok(Some((r, access))) if access >= Access::Write => {
                                     return store
-                                        .repo_path(&r.owner, &r.name)
+                                        .repo_path(r.id)
                                         .map_err(|_| "repository not found".to_string());
                                 }
                                 _ => return Err("you do not own this repository".to_string()),
@@ -112,7 +112,7 @@ pub async fn authorize(
                         }
                         Err(_) => return Err("could not create repository".to_string()),
                     };
-                    match store.ensure_repo_path(&repo.owner, &repo.name) {
+                    match store.ensure_repo_path(repo.id) {
                         Ok(p) => Ok(p),
                         Err(_) => {
                             let _ = db.delete_repo(repo.id).await;
@@ -290,7 +290,7 @@ mod tests {
         let alice = db.create_user("alice", "a@e.co", "p").await.unwrap();
         let bob = db.create_user("bob", "b@e.co", "p").await.unwrap();
         let repo = db.create_repo(alice.id, "secret", "private").await.unwrap();
-        store.ensure_repo_path("alice", "secret").unwrap();
+        store.ensure_repo_path(repo.id).unwrap();
         db.upsert_collaborator(&repo, bob.id, Access::Write).await.unwrap();
 
         assert!(authorize(&db, &store, false, &Service::Receive, "alice", "secret", bob.id).await.is_ok());
@@ -303,7 +303,7 @@ mod tests {
         let alice = db.create_user("alice", "a@e.co", "p").await.unwrap();
         let bob = db.create_user("bob", "b@e.co", "p").await.unwrap();
         let repo = db.create_repo(alice.id, "secret", "private").await.unwrap();
-        store.ensure_repo_path("alice", "secret").unwrap();
+        store.ensure_repo_path(repo.id).unwrap();
         db.upsert_collaborator(&repo, bob.id, Access::Read).await.unwrap();
 
         assert!(authorize(&db, &store, false, &Service::Upload, "alice", "secret", bob.id).await.is_ok());
@@ -317,8 +317,8 @@ mod tests {
         let (db, store, _tmp) = fixture().await;
         let alice = db.create_user("alice", "a@e.co", "p").await.unwrap();
         let bob = db.create_user("bob", "b@e.co", "p").await.unwrap();
-        db.create_repo(alice.id, "secret", "private").await.unwrap();
-        store.ensure_repo_path("alice", "secret").unwrap();
+        let secret = db.create_repo(alice.id, "secret", "private").await.unwrap();
+        store.ensure_repo_path(secret.id).unwrap();
 
         let err = authorize(&db, &store, false, &Service::Upload, "alice", "secret", bob.id).await.unwrap_err();
         assert_eq!(err, "repository not found");

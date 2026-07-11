@@ -4,6 +4,7 @@ mod collab;
 mod error;
 mod git_http;
 mod handlers;
+mod storage_migration;
 
 use gitfee_db::{Db, build_session_store};
 use gitfee_git::Store;
@@ -35,8 +36,15 @@ async fn main() {
             .map(|v| git_http::parse_bool(&v))
             .unwrap_or(false),
     };
+    let store = Arc::new(Store::new(&repos_root));
+    if let Err(e) =
+        storage_migration::migrate_to_id_layout(std::path::Path::new(&repos_root), &db, &store)
+            .await
+    {
+        panic!("gitfee: repo storage migration failed: {e}");
+    }
     let state = AppState {
-        store: Arc::new(Store::new(repos_root)),
+        store: store.clone(),
         push,
         db,
         sessions,

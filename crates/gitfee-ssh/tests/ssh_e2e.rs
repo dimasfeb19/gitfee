@@ -10,11 +10,10 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// Seed a bare repo with one commit on `main` containing README.md ("# hi\n").
-fn seed(root: &Path, owner: &str, name: &str) {
-    let path = root.join(owner).join(format!("{name}.git"));
-    std::fs::create_dir_all(&path).unwrap();
-    let repo = git2::Repository::init_bare(&path).unwrap();
+/// Seed repo `repo_id` with one commit on `main` containing README.md ("# hi\n").
+fn seed(store: &Store, repo_id: i64) {
+    let path = store.ensure_repo_path(repo_id).unwrap();
+    let repo = git2::Repository::open_bare(&path).unwrap();
     repo.set_head("refs/heads/main").unwrap();
     let sig = git2::Signature::new("T", "t@e.com", &git2::Time::new(1_700_000_000, 0)).unwrap();
     let readme = repo.blob(b"# hi\n").unwrap();
@@ -105,7 +104,9 @@ async fn git(
 
 struct Fixture {
     port: u16,
-    root: PathBuf,
+    store: Arc<Store>,
+    /// Repo id of the seeded `alice/site`.
+    site: i64,
     db: Arc<Db>,
     _tmp: tempfile::TempDir,
 }
@@ -121,10 +122,10 @@ async fn serve_fixture() -> Fixture {
     let store = Arc::new(Store::new(&root));
 
     let alice = db.create_user("alice", "a@e.co", "p").await.unwrap();
-    db.create_repo(alice.id, "site", "public").await.unwrap();
-    seed(&root, "alice", "site");
-    db.create_repo(alice.id, "vault", "private").await.unwrap();
-    seed(&root, "alice", "vault");
+    let site = db.create_repo(alice.id, "site", "public").await.unwrap();
+    seed(&store, site.id);
+    let vault = db.create_repo(alice.id, "vault", "private").await.unwrap();
+    seed(&store, vault.id);
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr: SocketAddr = listener.local_addr().unwrap();
@@ -137,7 +138,7 @@ async fn serve_fixture() -> Fixture {
     };
     let ctx = SshContext {
         db: db.clone(),
-        store,
+        store: store.clone(),
     };
     tokio::spawn(async move {
         let _ = serve_on(listener, config, ctx).await;
@@ -145,7 +146,8 @@ async fn serve_fixture() -> Fixture {
 
     Fixture {
         port,
-        root,
+        store,
+        site: site.id,
         db,
         _tmp: tmp,
     }
@@ -228,7 +230,7 @@ async fn ssh_git_end_to_end() {
         "owner push failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let bare = fx.root.join("alice").join("site.git");
+    let bare = fx.store.path_for(fx.site);
     let repo = git2::Repository::open_bare(&bare).unwrap();
     let summary = repo
         .find_reference("refs/heads/main")
@@ -297,7 +299,7 @@ async fn ssh_git_end_to_end() {
     );
     // The gate held: with it removed this fast-forward would have advanced main,
     // so the tip must still be alice's last commit.
-    let bare = fx.root.join("alice").join("site.git");
+    let bare = fx.store.path_for(fx.site);
     let repo = git2::Repository::open_bare(&bare).unwrap();
     let tip = repo
         .find_reference("refs/heads/main")
@@ -325,8 +327,9 @@ async fn ssh_git_end_to_end() {
         !out.status.success(),
         "push-create into another user's namespace should have been rejected"
     );
+    // site is 1 and vault is 2, so a repo created here would have taken id 3.
     assert!(
-        !fx.root.join("alice").join("somenewrepo.git").exists(),
+        !fx.store.path_for(3).exists(),
         "a denied push-create must not create the bare repo on disk"
     );
     assert!(
@@ -353,11 +356,12 @@ async fn ssh_git_end_to_end() {
         "push-create failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
+    let new_row = fx.db.find_repo_visible_to("alice", "new", None).await.unwrap();
     assert!(
-        fx.db.find_repo_visible_to("alice", "new", None).await.unwrap().is_some(),
+        new_row.is_some(),
         "push-create did not create the repo row"
     );
-    let created = fx.root.join("alice").join("new.git");
+    let created = fx.store.path_for(new_row.unwrap().0.id);
     let repo = git2::Repository::open_bare(&created).unwrap();
     assert!(repo.find_reference("refs/heads/main").is_ok());
 

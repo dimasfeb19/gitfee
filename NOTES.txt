@@ -1,12 +1,17 @@
-Next Up: repo transfer + Access::Owner
+Next Up: Access::Owner, then repo transfer
 
-Transfer moves data/repos/<owner>/<repo>.git on disk, so it needs its own
-slice: rollback on a failed move, and a decision about in-flight pushes.
-That is also when Access::Owner earns its keep — delete and transfer are the
-first operations an admin collaborator must not be able to perform.
+Storage is id-based now, so transfer is a single UPDATE: no disk move, no
+rollback, no in-flight push to reason about. What is still missing is the
+access level above admin. access_level() maps the owner to Access::Admin, so an
+admin collaborator is indistinguishable from the owner.
+
+That is not a hole today, because there is no owner-only power to abuse: there
+is no delete-repo route, and delete_repo() is only reached as a rollback when
+disk init fails. It becomes a hole the moment transfer ships, because transfer
+is the first operation an admin must not be able to perform. So Access::Owner
+lands first, not as a refactor but as the thing that makes transfer safe.
 
 Loose ends:
-- Store::list_repos (gitfee-git) is dead production code now, prune it
 - the web proxy routes turn a gated 404 into []/200, decide if that's ok
   (listCollaborators swallows any non-ok, so a non-admin sees [] not 403)
 - repo.rs: the rebind comment sits above the wrong test

@@ -115,7 +115,9 @@ The gaps, because they are the difference between this and something you should
 point a domain name at:
 
 - The schema is created at startup. There is no migration story, so upgrading
-  across a schema change is on you.
+  across a schema change is on you. Repository layout is versioned by a marker
+  file (`data/repos/.gitfee-layout`) and migrated once at boot, but that is a
+  one-shot for one migration, not a framework.
 - Cookie-authenticated mutation routes have no CSRF token. `SameSite=Lax` and
   JSON-only bodies make it defensible for now, not correct.
 - No rate limiting anywhere, on sign-in or anything else.
