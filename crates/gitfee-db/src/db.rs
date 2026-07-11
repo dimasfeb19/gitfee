@@ -76,17 +76,6 @@ impl Db {
         Ok(db)
     }
 
-    /// Close the pool so every subsequent query fails. Exists for tests that
-    /// need to induce a genuine `DbError` from outside this crate, e.g. to
-    /// prove a caller aborts on a transient database failure instead of
-    /// mistaking it for a missing row. Gated behind `test-util`: `Db` is
-    /// shared process-wide as an `Arc`, and closing its pool is irreversible,
-    /// so this must not exist in a release build.
-    #[cfg(feature = "test-util")]
-    pub async fn close(&self) {
-        self.pool.close().await;
-    }
-
     async fn migrate(&self) -> Result<(), DbError> {
         let id_pk = match self.kind {
             Backend::Sqlite => "INTEGER PRIMARY KEY AUTOINCREMENT",
