@@ -4,6 +4,7 @@ mod collab;
 mod error;
 mod git_http;
 mod handlers;
+mod transfer;
 
 use gitfee_db::{Db, build_session_store};
 use gitfee_git::Store;

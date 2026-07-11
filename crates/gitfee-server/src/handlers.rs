@@ -42,6 +42,7 @@ pub fn router(state: AppState) -> Router {
         .merge(crate::auth::routes())
         .merge(crate::collab::routes())
         .merge(crate::git_http::routes())
+        .merge(crate::transfer::routes())
         .with_state(state)
 }
 

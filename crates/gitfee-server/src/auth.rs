@@ -30,6 +30,7 @@ pub fn db_error_response(e: &DbError) -> Response {
         DbError::InvalidName => (StatusCode::BAD_REQUEST, "invalid_name"),
         DbError::InvalidKey => (StatusCode::BAD_REQUEST, "invalid_key"),
         DbError::BadCredentials => (StatusCode::UNAUTHORIZED, "bad_credentials"),
+        DbError::NotFound => (StatusCode::NOT_FOUND, "not_found"),
         _ => (StatusCode::INTERNAL_SERVER_ERROR, "internal"),
     };
     (code, Json(json!({ "error": slug }))).into_response()
