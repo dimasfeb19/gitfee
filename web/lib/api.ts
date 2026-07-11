@@ -388,3 +388,16 @@ export async function deleteCollaborator(
   });
   return { ok: res.ok, status: res.status };
 }
+
+export async function deleteRepo(
+  owner: string,
+  repo: string,
+  sessionToken: string,
+): Promise<{ ok: boolean; status: number }> {
+  const res = await fetch(`${BASE}/api/repos/${enc(owner)}/${enc(repo)}`, {
+    method: "DELETE",
+    headers: { authorization: `Bearer ${sessionToken}` },
+    cache: "no-store",
+  });
+  return { ok: res.ok, status: res.status };
+}
