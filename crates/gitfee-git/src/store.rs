@@ -57,6 +57,20 @@ impl Store {
         Ok(self.root.join(owner).join(format!("{repo}.git")))
     }
 
+    /// Where repo `repo_id` lives: `<root>/<lo>/<hi>/<id>.git`.
+    ///
+    /// Pure: no I/O, no existence check. The shard comes from the id's low
+    /// bytes, which spread a sequential counter evenly without a hash — ids
+    /// 1..=256 land in 256 distinct directories.
+    pub fn path_for(&self, repo_id: i64) -> PathBuf {
+        let lo = (repo_id & 0xff) as u8;
+        let hi = ((repo_id >> 8) & 0xff) as u8;
+        self.root
+            .join(format!("{lo:02x}"))
+            .join(format!("{hi:02x}"))
+            .join(format!("{repo_id}.git"))
+    }
+
     pub fn repo_path(&self, owner: &str, repo: &str) -> Result<PathBuf, GitError> {
         let path = self.validated_repo_path(owner, repo)?;
         if !path.is_dir() {
@@ -199,5 +213,27 @@ mod tests {
         let store = Store::new(fx.root());
         assert!(matches!(store.ensure_repo_path("..", "beta"), Err(GitError::InvalidName)));
         assert!(matches!(store.ensure_repo_path("alice", "../x"), Err(GitError::InvalidName)));
+    }
+
+    #[test]
+    fn path_for_is_sharded_on_the_low_bytes_of_the_id() {
+        let store = Store::new("/srv/repos");
+        assert_eq!(store.path_for(1), PathBuf::from("/srv/repos/01/00/1.git"));
+        assert_eq!(store.path_for(255), PathBuf::from("/srv/repos/ff/00/255.git"));
+        // 256 == 0x0100: low byte 0x00, second byte 0x01.
+        assert_eq!(store.path_for(256), PathBuf::from("/srv/repos/00/01/256.git"));
+        // 257 == 0x0101: both bytes 0x01 — the second shard level is real.
+        assert_eq!(store.path_for(257), PathBuf::from("/srv/repos/01/01/257.git"));
+    }
+
+    #[test]
+    fn sequential_ids_spread_across_shards() {
+        // The whole point of sharding on the low byte: a sequential id counter
+        // must not pile every repo into one directory.
+        let store = Store::new("/srv/repos");
+        let dirs: std::collections::HashSet<PathBuf> = (1..=1000)
+            .map(|id| store.path_for(id).parent().unwrap().to_path_buf())
+            .collect();
+        assert!(dirs.len() >= 250, "expected a wide spread, got {} dirs", dirs.len());
     }
 }
