@@ -152,7 +152,6 @@ impl Db {
 #[cfg(test)]
 mod tests {
     use crate::db::tests::mem_db;
-    use crate::session::SessionStore;
 
     #[tokio::test]
     async fn create_find_and_list_repos() {
@@ -270,43 +269,5 @@ mod tests {
         assert_eq!(seen[0].name, "secret");
         // A grant to bob must not make it visible to anyone else.
         assert!(db.list_repos_visible_to(None).await.unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn postgres_roundtrip_when_available() {
-        let Ok(url) = std::env::var("GITFEE_TEST_DATABASE_URL") else {
-            eprintln!("skipping: set GITFEE_TEST_DATABASE_URL to run");
-            return;
-        };
-        let db = crate::db::Db::connect(&url).await.unwrap();
-
-        let suffix = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let username = format!("pguser{suffix}");
-        let reponame = format!("pgrepo{suffix}");
-
-        let user = db
-            .create_user(&username, "pg@e.co", "s3cret")
-            .await
-            .unwrap();
-        assert_eq!(user.username, username);
-
-        let repo = db
-            .create_repo(user.id, &reponame, "public")
-            .await
-            .unwrap();
-        assert_eq!(repo.owner, username);
-        assert_eq!(repo.name, reponame);
-
-        let found = db.find_repo(&username, &reponame).await.unwrap().unwrap();
-        assert_eq!(found.id, repo.id);
-
-        let store = crate::session::SqlSessions::new(&db);
-        let token = store.create(user.id, 3600).await.unwrap();
-        assert_eq!(store.user_id(&token).await.unwrap(), Some(user.id));
-        store.revoke(&token).await.unwrap();
-        assert_eq!(store.user_id(&token).await.unwrap(), None);
     }
 }

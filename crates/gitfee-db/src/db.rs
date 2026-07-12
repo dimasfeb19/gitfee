@@ -143,9 +143,42 @@ impl Db {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
+    /// A fresh database for one test. On sqlite that is an in-memory db, which
+    /// is private to its connection for free. On postgres it is a private
+    /// SCHEMA: the tests run in parallel, and they would otherwise collide on
+    /// the first `alice` each of them creates.
     pub(crate) async fn mem_db() -> Db {
-        Db::connect("sqlite::memory:").await.unwrap()
+        let Ok(base) = std::env::var("GITFEE_TEST_DATABASE_URL") else {
+            return Db::connect("sqlite::memory:").await.unwrap();
+        };
+
+        // Nanos alone collide - parallel tests land on the same tick.
+        static N: AtomicU64 = AtomicU64::new(0);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let schema = format!("t_{nanos}_{}", N.fetch_add(1, Ordering::Relaxed));
+
+        sqlx::any::install_default_drivers();
+        let admin = AnyPoolOptions::new()
+            .max_connections(1)
+            .connect(&base)
+            .await
+            .unwrap();
+        sqlx::query(&format!("CREATE SCHEMA {schema}"))
+            .execute(&admin)
+            .await
+            .unwrap();
+        admin.close().await;
+
+        // search_path sends Db::connect's CREATE TABLEs into our schema, so the
+        // test gets its own copy of every table without touching production code.
+        let sep = if base.contains('?') { '&' } else { '?' };
+        let url = format!("{base}{sep}options=-c%20search_path%3D{schema}");
+        Db::connect(&url).await.unwrap()
     }
 
     #[tokio::test]

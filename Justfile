@@ -76,6 +76,15 @@ api PACKAGE="server" TARGET="run" *FLAGS:
 test *FLAGS:
     @cargo test {{ FLAGS }}
 
+# Run the gitfee-db suite against a real postgres (everything else is sqlite).
+# Needs docker. The db is dropped and recreated each run.
+[group("check")]
+test-pg: db-up
+    @until docker compose exec -T postgres pg_isready -U gitfee -q; do sleep 0.3; done
+    @docker compose exec -T postgres psql -U gitfee -d postgres -q -c 'DROP DATABASE IF EXISTS gitfee_test'
+    @docker compose exec -T postgres psql -U gitfee -d postgres -q -c 'CREATE DATABASE gitfee_test'
+    @GITFEE_TEST_DATABASE_URL='postgres://gitfee:gitfee@127.0.0.1:5437/gitfee_test' cargo test -p gitfee-db
+
 # Lint every crate and target with clippy.
 [group("check")]
 lint:
