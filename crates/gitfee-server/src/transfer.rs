@@ -48,7 +48,11 @@ async fn propose(
     }
     match state.db.propose_transfer(&repo, to.id).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        // The recipient already has a repo of this name.
+        // The recipient vanished between find_user_by_name and here.
+        Err(DbError::NotFound) => err(StatusCode::NOT_FOUND, "user_not_found"),
+        // name_taken is unreachable from propose now (the pre-check moved to
+        // accept, where the person who learns of the collision can fix it),
+        // but it is still a correct mapping if this ever fires.
         Err(DbError::Conflict) => err(StatusCode::CONFLICT, "name_taken"),
         Err(_) => err(StatusCode::INTERNAL_SERVER_ERROR, "internal"),
     }
@@ -115,13 +119,12 @@ async fn decline(
     Path(repo_id): Path<i64>,
 ) -> Response {
     // Only the recipient may decline, and declining an offer that is not yours
-    // must not tell you it exists.
-    match state.db.find_transfer(repo_id).await {
-        Ok(Some(to)) if to == user.id => match state.db.cancel_transfer(repo_id).await {
-            Ok(()) => StatusCode::NO_CONTENT.into_response(),
-            Err(_) => err(StatusCode::INTERNAL_SERVER_ERROR, "internal"),
-        },
-        Ok(_) => err(StatusCode::NOT_FOUND, "no_such_transfer"),
+    // must not tell you it exists. cancel_transfer_for is the only gate: it
+    // deletes only the offer addressed to this user, so a re-pointed offer
+    // cannot be deleted out from under the new recipient.
+    match state.db.cancel_transfer_for(repo_id, user.id).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(DbError::NotFound) => err(StatusCode::NOT_FOUND, "no_such_transfer"),
         Err(_) => err(StatusCode::INTERNAL_SERVER_ERROR, "internal"),
     }
 }
@@ -230,6 +233,9 @@ mod tests {
         let absent = send(&state, "POST", "/api/repos/alice/ghost/transfer", Some(&bob_tok), r#"{"to":"bob"}"#).await;
         assert_eq!(denied.status(), StatusCode::NOT_FOUND);
         assert_eq!(absent.status(), StatusCode::NOT_FOUND);
+        // Denial and absence must be the SAME response, not just the same
+        // status - a body divergence would still be a covert oracle.
+        assert_eq!(json(denied).await, json(absent).await);
     }
 
     #[tokio::test]
@@ -302,5 +308,42 @@ mod tests {
         let bob_tok = state.sessions.create(bob.id, 3600).await.unwrap();
         let res = send(&state, "GET", "/api/repos/alice/site/transfer", Some(&bob_tok), "").await;
         assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn a_pat_cannot_give_away_a_repo() {
+        // AuthUser is session-only: it resolves the bearer token via
+        // state.sessions.user_id() and never calls verify_token. Pin it here so
+        // a future PAT branch on AuthUser cannot silently hand away a repo.
+        let tmp = TempDir::new().unwrap();
+        let state = test_app_state(Store::new(tmp.path()), PushConfig::disabled()).await;
+        let alice = state.db.create_user("alice", "a@e.co", "p").await.unwrap();
+        state.db.create_user("bob", "b@e.co", "p").await.unwrap();
+        state.db.create_repo(alice.id, "site", "public").await.unwrap();
+        let pat = state.db.create_token(alice.id, "laptop").await.unwrap().0;
+
+        let res = send(&state, "POST", "/api/repos/alice/site/transfer", Some(&pat), r#"{"to":"bob"}"#).await;
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn accepting_a_transfer_into_a_name_you_already_have_is_409() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_app_state(Store::new(tmp.path()), PushConfig::disabled()).await;
+        let alice = state.db.create_user("alice", "a@e.co", "p").await.unwrap();
+        let bob = state.db.create_user("bob", "b@e.co", "p").await.unwrap();
+        let repo = state.db.create_repo(alice.id, "site", "public").await.unwrap();
+        // Bob already owns a repo named "site" of his own.
+        state.db.create_repo(bob.id, "site", "public").await.unwrap();
+
+        let alice_tok = state.sessions.create(alice.id, 3600).await.unwrap();
+        let res = send(&state, "POST", "/api/repos/alice/site/transfer", Some(&alice_tok), r#"{"to":"bob"}"#).await;
+        assert_eq!(res.status(), StatusCode::NO_CONTENT);
+
+        let bob_tok = state.sessions.create(bob.id, 3600).await.unwrap();
+        let uri = format!("/api/transfers/{}/accept", repo.id);
+        let res = send(&state, "POST", &uri, Some(&bob_tok), "").await;
+        assert_eq!(res.status(), StatusCode::CONFLICT);
+        assert_eq!(json(res).await["error"], "name_taken");
     }
 }
