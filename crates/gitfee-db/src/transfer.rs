@@ -27,9 +27,6 @@ impl Db {
         if to_user_id == repo.owner_id {
             return Err(DbError::Conflict);
         }
-        if self.name_taken_by(to_user_id, &repo.name).await? {
-            return Err(DbError::Conflict);
-        }
         sqlx::query(&rebind(
             "INSERT INTO repo_transfers (repo_id, to_user_id, created_at) VALUES (?, ?, ?) \
              ON CONFLICT (repo_id) DO UPDATE SET to_user_id = ?, created_at = ?",
@@ -56,23 +53,30 @@ impl Db {
         Ok(row.is_some())
     }
 
-    async fn name_taken_by(&self, user_id: i64, name: &str) -> Result<bool, DbError> {
-        let row = sqlx::query_as::<_, (i64,)>(&rebind(
-            "SELECT 1 FROM repos WHERE owner_id = ? AND name = ?",
-            self.kind,
-        ))
-        .bind(user_id)
-        .bind(name)
-        .fetch_optional(&self.pool)
-        .await?;
-        Ok(row.is_some())
-    }
-
     pub async fn cancel_transfer(&self, repo_id: i64) -> Result<(), DbError> {
         sqlx::query(&rebind("DELETE FROM repo_transfers WHERE repo_id = ?", self.kind))
             .bind(repo_id)
             .execute(&self.pool)
             .await?;
+        Ok(())
+    }
+
+    /// Withdraw the offer for `repo_id`, but only if it is addressed to
+    /// `recipient_id`. `DbError::NotFound` means there was no such offer - which
+    /// is also the answer when the offer is someone else's, so declining another
+    /// user's offer cannot tell you it exists.
+    pub async fn cancel_transfer_for(&self, repo_id: i64, recipient_id: i64) -> Result<(), DbError> {
+        let res = sqlx::query(&rebind(
+            "DELETE FROM repo_transfers WHERE repo_id = ? AND to_user_id = ?",
+            self.kind,
+        ))
+        .bind(repo_id)
+        .bind(recipient_id)
+        .execute(&self.pool)
+        .await?;
+        if res.rows_affected() == 0 {
+            return Err(DbError::NotFound);
+        }
         Ok(())
     }
 
@@ -261,29 +265,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_name_collision_at_the_destination_is_a_conflict() {
+    async fn a_collision_at_the_destination_is_caught_at_accept() {
+        // propose_transfer no longer pre-checks the recipient's namespace - that
+        // check had no visibility filter and let a sender learn whether the
+        // recipient owns a private repo of the same name. The collision now
+        // surfaces only at accept, where UNIQUE(owner_id, name) catches it and
+        // it must surface as a Conflict, not a raw sqlx error.
         let db = mem_db().await;
         let alice = db.create_user("alice", "a@e.co", "p").await.unwrap();
         let bob = db.create_user("bob", "b@e.co", "p").await.unwrap();
         let repo = db.create_repo(alice.id, "site", "public").await.unwrap();
 
-        // Bob already has a repo of that name: reject at propose.
+        // Bob already has a repo of that name - propose still succeeds.
         db.create_repo(bob.id, "site", "public").await.unwrap();
-        assert!(matches!(db.propose_transfer(&repo, bob.id).await, Err(DbError::Conflict)));
-    }
-
-    #[tokio::test]
-    async fn a_collision_created_after_the_offer_is_caught_at_accept() {
-        // The window between propose and accept is real: Bob can create the
-        // name himself in between. UNIQUE(owner_id, name) catches it either way,
-        // but it must surface as a Conflict, not a raw sqlx error.
-        let db = mem_db().await;
-        let alice = db.create_user("alice", "a@e.co", "p").await.unwrap();
-        let bob = db.create_user("bob", "b@e.co", "p").await.unwrap();
-        let repo = db.create_repo(alice.id, "site", "public").await.unwrap();
-
         db.propose_transfer(&repo, bob.id).await.unwrap();
-        db.create_repo(bob.id, "site", "public").await.unwrap();
 
         assert!(matches!(db.accept_transfer(repo.id, bob.id).await, Err(DbError::Conflict)));
         // And nothing moved.
@@ -353,6 +348,26 @@ mod tests {
         db.cancel_transfer(repo.id).await.unwrap();
         assert_eq!(db.find_transfer(repo.id).await.unwrap(), None);
         assert!(matches!(db.accept_transfer(repo.id, bob.id).await, Err(DbError::NotFound)));
+    }
+
+    #[tokio::test]
+    async fn cancel_transfer_for_only_withdraws_the_named_recipients_offer() {
+        // If the owner re-points the offer to a third party in the window
+        // before a decline lands, the original recipient's decline must not be
+        // able to delete the new recipient's offer.
+        let db = mem_db().await;
+        let alice = db.create_user("alice", "a@e.co", "p").await.unwrap();
+        let bob = db.create_user("bob", "b@e.co", "p").await.unwrap();
+        let carol = db.create_user("carol", "c@e.co", "p").await.unwrap();
+        let repo = db.create_repo(alice.id, "site", "public").await.unwrap();
+
+        db.propose_transfer(&repo, bob.id).await.unwrap();
+        assert!(matches!(
+            db.cancel_transfer_for(repo.id, carol.id).await,
+            Err(DbError::NotFound)
+        ));
+        // Bob's offer is untouched.
+        assert_eq!(db.find_transfer(repo.id).await.unwrap(), Some(bob.id));
     }
 
     #[tokio::test]
