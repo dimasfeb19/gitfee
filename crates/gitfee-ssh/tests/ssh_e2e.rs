@@ -522,3 +522,65 @@ async fn read_collaborator_clones_but_cannot_push_over_ssh() {
     let out = git(Some(&dest), &bob_key, fx.port, &["push", "origin", "main"]).await;
     assert!(!out.status.success(), "read collaborator pushed over ssh");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn after_a_transfer_the_old_owner_can_still_push() {
+    // The transfer inserts a `write` grant for the previous owner. That grant
+    // has to be real on the wire, not just a row: alice must still be able to
+    // push to a repo she no longer owns - and to a directory that never moved,
+    // because the path comes from the repo's id.
+    let fx = serve_fixture().await;
+    let keys = tempfile::TempDir::new().unwrap();
+    let work = tempfile::TempDir::new().unwrap();
+
+    let (alice_key, alice_pub) = gen_keypair(keys.path(), "alice");
+    let alice = fx.db.find_user_by_name("alice").await.unwrap().unwrap();
+    fx.db.add_key(alice.id, "laptop", &alice_pub).await.unwrap();
+
+    let bob = fx.db.create_user("bob", "b@e.co", "p").await.unwrap();
+    let (vault, _) = fx
+        .db
+        .find_repo_visible_to("alice", "vault", Some(alice.id))
+        .await
+        .unwrap()
+        .unwrap();
+
+    fx.db.propose_transfer(&vault, bob.id).await.unwrap();
+    fx.db.accept_transfer(vault.id, bob.id).await.unwrap();
+
+    // Bob owns it, and owns it as Owner - not merely Admin.
+    let (_, bob_access) = fx
+        .db
+        .find_repo_visible_to("bob", "vault", Some(bob.id))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(bob_access, Access::Owner);
+
+    // The URL is bob's now. Not a byte moved on disk.
+    let url = format!("ssh://git@127.0.0.1:{}/bob/vault.git", fx.port);
+    let dest = work.path().join("after-transfer");
+    let out = git(None, &alice_key, fx.port, &["clone", &url, dest.to_str().unwrap()]).await;
+    assert!(
+        out.status.success(),
+        "the previous owner could not clone: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    std::fs::write(dest.join("from-alice.txt"), b"still here\n").unwrap();
+    assert!(git(Some(&dest), &alice_key, fx.port, &["add", "."]).await.status.success());
+    let out = git(
+        Some(&dest),
+        &alice_key,
+        fx.port,
+        &["-c", "user.name=A", "-c", "user.email=a@e.co", "commit", "-m", "alice"],
+    )
+    .await;
+    assert!(out.status.success());
+    let out = git(Some(&dest), &alice_key, fx.port, &["push", "origin", "main"]).await;
+    assert!(
+        out.status.success(),
+        "the previous owner's write grant did not survive the transfer: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
