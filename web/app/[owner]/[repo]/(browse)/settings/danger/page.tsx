@@ -1,7 +1,7 @@
 import { notFound, redirect } from "next/navigation";
 import type { Metadata } from "next";
 import { currentUser, getSessionToken } from "@/lib/session";
-import { getPendingTransfer, getRepoSummary } from "@/lib/api";
+import { atLeast, getPendingTransfer, getRepoSummary } from "@/lib/api";
 import { orNotFound } from "@/lib/not-found";
 import { DeleteRepo } from "@/components/repo/delete-repo";
 import { TransferRepo } from "@/components/repo/transfer-repo";
@@ -26,7 +26,7 @@ export default async function DangerPage({
 
   const token = await getSessionToken();
   const summary = await orNotFound(getRepoSummary(owner, repo, token));
-  if (summary.viewer_access !== "owner") notFound();
+  if (!atLeast(summary.viewer_access, "owner")) notFound();
 
   const pending = token ? await getPendingTransfer(owner, repo, token) : null;
 

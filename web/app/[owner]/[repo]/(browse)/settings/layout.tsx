@@ -1,5 +1,5 @@
 import Link from "next/link";
-import { getRepoSummary } from "@/lib/api";
+import { atLeast, getRepoSummary } from "@/lib/api";
 import { getSessionToken } from "@/lib/session";
 
 export default async function SettingsLayout({
@@ -12,7 +12,7 @@ export default async function SettingsLayout({
   const { owner, repo } = await params;
   const token = await getSessionToken();
   const summary = await getRepoSummary(owner, repo, token).catch(() => null);
-  const isOwner = summary?.viewer_access === "owner";
+  const isOwner = summary ? atLeast(summary.viewer_access, "owner") : false;
 
   return (
     <div className="mx-auto flex w-full max-w-4xl gap-8">
