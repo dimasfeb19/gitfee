@@ -401,3 +401,87 @@ export async function deleteRepo(
   });
   return { ok: res.ok, status: res.status };
 }
+
+export type TransferOffer = { to: string };
+export type PendingTransfer = { repo_id: number; owner: string; name: string };
+
+const transferPath = (owner: string, repo: string) =>
+  `/api/repos/${enc(owner)}/${enc(repo)}/transfer`;
+
+export async function getPendingTransfer(
+  owner: string,
+  repo: string,
+  sessionToken: string,
+): Promise<TransferOffer | null> {
+  const res = await fetch(`${BASE}${transferPath(owner, repo)}`, {
+    headers: { authorization: `Bearer ${sessionToken}` },
+    cache: "no-store",
+  });
+  if (!res.ok) return null;
+  return (await res.json().catch(() => null)) as TransferOffer | null;
+}
+
+export async function proposeTransfer(
+  owner: string,
+  repo: string,
+  to: string,
+  sessionToken: string,
+): Promise<{ ok: boolean; status: number; error?: string }> {
+  const res = await fetch(`${BASE}${transferPath(owner, repo)}`, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${sessionToken}` },
+    body: JSON.stringify({ to }),
+    cache: "no-store",
+  });
+  if (res.ok) return { ok: true, status: res.status };
+  const data = (await res.json().catch(() => ({}))) as { error?: string };
+  return { ok: false, status: res.status, error: data.error ?? "transfer_failed" };
+}
+
+export async function cancelTransfer(
+  owner: string,
+  repo: string,
+  sessionToken: string,
+): Promise<{ ok: boolean; status: number }> {
+  const res = await fetch(`${BASE}${transferPath(owner, repo)}`, {
+    method: "DELETE",
+    headers: { authorization: `Bearer ${sessionToken}` },
+    cache: "no-store",
+  });
+  return { ok: res.ok, status: res.status };
+}
+
+export async function listTransfers(sessionToken: string): Promise<PendingTransfer[]> {
+  const res = await fetch(`${BASE}/api/transfers`, {
+    headers: { authorization: `Bearer ${sessionToken}` },
+    cache: "no-store",
+  });
+  if (!res.ok) return [];
+  return (await res.json().catch(() => [])) as PendingTransfer[];
+}
+
+export async function acceptTransfer(
+  repoId: number,
+  sessionToken: string,
+): Promise<{ ok: boolean; status: number; error?: string }> {
+  const res = await fetch(`${BASE}/api/transfers/${repoId}/accept`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${sessionToken}` },
+    cache: "no-store",
+  });
+  if (res.ok) return { ok: true, status: res.status };
+  const data = (await res.json().catch(() => ({}))) as { error?: string };
+  return { ok: false, status: res.status, error: data.error ?? "accept_failed" };
+}
+
+export async function declineTransfer(
+  repoId: number,
+  sessionToken: string,
+): Promise<{ ok: boolean; status: number }> {
+  const res = await fetch(`${BASE}/api/transfers/${repoId}`, {
+    method: "DELETE",
+    headers: { authorization: `Bearer ${sessionToken}` },
+    cache: "no-store",
+  });
+  return { ok: res.ok, status: res.status };
+}
