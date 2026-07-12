@@ -1,5 +1,5 @@
 use crate::access::{access_level, Access};
-use crate::db::{rebind, Db};
+use crate::db::{now, rebind, Db};
 use crate::error::DbError;
 use crate::user::valid_username;
 
@@ -16,13 +16,6 @@ pub struct Repo {
 pub struct RepoRef {
     pub owner: String,
     pub name: String,
-}
-
-fn now() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
 }
 
 impl Db {

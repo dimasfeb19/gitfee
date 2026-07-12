@@ -1,4 +1,4 @@
-use crate::db::{Db, rebind};
+use crate::db::{now, Db, rebind};
 use crate::error::DbError;
 use crate::session::{gen_token, hash_token};
 
@@ -7,13 +7,6 @@ pub struct TokenInfo {
     pub id: i64,
     pub name: String,
     pub created_at: i64,
-}
-
-fn now() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
 }
 
 impl Db {

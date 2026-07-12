@@ -1,4 +1,4 @@
-use crate::db::{rebind, Db};
+use crate::db::{now, rebind, Db};
 use crate::error::DbError;
 use argon2::Argon2;
 use argon2::password_hash::{
@@ -22,13 +22,6 @@ pub fn valid_username(s: &str) -> bool {
         && s.chars().all(ok_char)
         && !s.starts_with(['-', '_'])
         && !s.ends_with(['-', '_'])
-}
-
-fn now() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
 }
 
 fn hash_password(password: &str) -> Result<String, DbError> {

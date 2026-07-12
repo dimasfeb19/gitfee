@@ -37,6 +37,14 @@ pub(crate) fn rebind(sql: &str, kind: Backend) -> String {
     out
 }
 
+/// Seconds since the epoch. Every table's `created_at` uses this.
+pub(crate) fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
 impl Db {
     /// Connect from a url (e.g. `sqlite://./data/gitfee.db`, `sqlite::memory:`,
     /// `postgres://...`) and apply the schema.

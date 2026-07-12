@@ -1,4 +1,4 @@
-use crate::db::{rebind, Db};
+use crate::db::{now, rebind, Db};
 use crate::error::DbError;
 use crate::repo::Repo;
 
@@ -8,13 +8,6 @@ pub struct PendingTransfer {
     pub repo_id: i64,
     pub owner: String,
     pub name: String,
-}
-
-fn now() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
 }
 
 impl Db {
