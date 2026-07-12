@@ -35,8 +35,24 @@ export type CommitInfo = {
 
 export class ApiNotFound extends Error {}
 
+/** The server could not be reached at all - not a 4xx, not a 5xx, no response.
+ *  Distinct from an HTTP error on purpose: "you may not see this" and "the
+ *  server is not there" must not collapse into the same empty list. */
+export class ApiUnreachable extends Error {}
+
+/** Every call to the API goes through here. A rejected fetch means the backend
+ *  is unreachable; it becomes an ApiUnreachable, which the root error boundary
+ *  renders. HTTP status handling is left to the caller, unchanged. */
+async function safeFetch(input: string, init?: RequestInit): Promise<Response> {
+  try {
+    return await fetch(input, init);
+  } catch {
+    throw new ApiUnreachable(input);
+  }
+}
+
 async function apiGet<T>(path: string, token?: string | null): Promise<T> {
-  const res = await fetch(`${BASE}${path}`, {
+  const res = await safeFetch(`${BASE}${path}`, {
     headers: token ? { authorization: `Bearer ${token}` } : undefined,
     cache: "no-store",
   });
@@ -68,7 +84,7 @@ export async function commitFile(
   token: string,
 ): Promise<CommitFileResult> {
   const url = `${BASE}/api/repos/${enc(input.owner)}/${enc(input.repo)}/contents/${enc(input.ref)}/${encPath(input.path)}`;
-  const res = await fetch(url, {
+  const res = await safeFetch(url, {
     method: "PUT",
     headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
     cache: "no-store",
@@ -95,7 +111,7 @@ export type AuthResult =
   | { ok: false; status: number; error: string };
 
 async function authPost(path: string, body: unknown): Promise<AuthResult> {
-  const res = await fetch(`${BASE}${path}`, {
+  const res = await safeFetch(`${BASE}${path}`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify(body),
@@ -119,7 +135,7 @@ export const authLogin = (username: string, password: string) =>
   authPost("/auth/login", { username, password });
 
 export async function authLogout(token: string): Promise<void> {
-  await fetch(`${BASE}/auth/logout`, {
+  await safeFetch(`${BASE}/auth/logout`, {
     method: "POST",
     headers: { authorization: `Bearer ${token}` },
     cache: "no-store",
@@ -127,7 +143,7 @@ export async function authLogout(token: string): Promise<void> {
 }
 
 export async function authMe(token: string): Promise<SessionUser | null> {
-  const res = await fetch(`${BASE}/auth/me`, {
+  const res = await safeFetch(`${BASE}/auth/me`, {
     headers: { authorization: `Bearer ${token}` },
     cache: "no-store",
   });
@@ -145,7 +161,7 @@ export async function createRepo(
   name: string,
   visibility?: string,
 ): Promise<CreateRepoResult> {
-  const res = await fetch(`${BASE}/api/repos`, {
+  const res = await safeFetch(`${BASE}/api/repos`, {
     method: "POST",
     headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
     body: JSON.stringify({ name, visibility: visibility ?? null }),
@@ -172,7 +188,7 @@ export async function createToken(
   sessionToken: string,
   name: string,
 ): Promise<CreateTokenResult> {
-  const res = await fetch(`${BASE}/auth/tokens`, {
+  const res = await safeFetch(`${BASE}/auth/tokens`, {
     method: "POST",
     headers: { "content-type": "application/json", authorization: `Bearer ${sessionToken}` },
     body: JSON.stringify({ name }),
@@ -199,7 +215,7 @@ export async function createToken(
 }
 
 export async function listTokens(sessionToken: string): Promise<TokenInfo[]> {
-  const res = await fetch(`${BASE}/auth/tokens`, {
+  const res = await safeFetch(`${BASE}/auth/tokens`, {
     headers: { authorization: `Bearer ${sessionToken}` },
     cache: "no-store",
   });
@@ -211,7 +227,7 @@ export async function deleteToken(
   sessionToken: string,
   id: number,
 ): Promise<{ ok: boolean; status: number }> {
-  const res = await fetch(`${BASE}/auth/tokens/${id}`, {
+  const res = await safeFetch(`${BASE}/auth/tokens/${id}`, {
     method: "DELETE",
     headers: { authorization: `Bearer ${sessionToken}` },
     cache: "no-store",
@@ -226,7 +242,7 @@ export type AddKeyResult =
   | { ok: false; status: number; error: string };
 
 export async function addKey(sessionToken: string, name: string, key: string): Promise<AddKeyResult> {
-  const res = await fetch(`${BASE}/auth/keys`, {
+  const res = await safeFetch(`${BASE}/auth/keys`, {
     method: "POST",
     headers: { "content-type": "application/json", authorization: `Bearer ${sessionToken}` },
     body: JSON.stringify({ name, key }),
@@ -245,7 +261,7 @@ export async function addKey(sessionToken: string, name: string, key: string): P
 }
 
 export async function listKeys(sessionToken: string): Promise<KeyInfo[]> {
-  const res = await fetch(`${BASE}/auth/keys`, {
+  const res = await safeFetch(`${BASE}/auth/keys`, {
     headers: { authorization: `Bearer ${sessionToken}` },
     cache: "no-store",
   });
@@ -254,7 +270,7 @@ export async function listKeys(sessionToken: string): Promise<KeyInfo[]> {
 }
 
 export async function deleteKey(sessionToken: string, id: number): Promise<{ ok: boolean; status: number }> {
-  const res = await fetch(`${BASE}/auth/keys/${id}`, {
+  const res = await safeFetch(`${BASE}/auth/keys/${id}`, {
     method: "DELETE",
     headers: { authorization: `Bearer ${sessionToken}` },
     cache: "no-store",
@@ -349,7 +365,7 @@ export async function listCollaborators(
   repo: string,
   sessionToken: string,
 ): Promise<Collaborator[]> {
-  const res = await fetch(`${BASE}${collabPath(owner, repo)}`, {
+  const res = await safeFetch(`${BASE}${collabPath(owner, repo)}`, {
     headers: { authorization: `Bearer ${sessionToken}` },
     cache: "no-store",
   });
@@ -364,7 +380,7 @@ export async function putCollaborator(
   role: CollabRole,
   sessionToken: string,
 ): Promise<{ ok: boolean; status: number; error?: string }> {
-  const res = await fetch(`${BASE}${collabPath(owner, repo)}/${enc(username)}`, {
+  const res = await safeFetch(`${BASE}${collabPath(owner, repo)}/${enc(username)}`, {
     method: "PUT",
     headers: { "content-type": "application/json", authorization: `Bearer ${sessionToken}` },
     body: JSON.stringify({ role }),
@@ -381,7 +397,7 @@ export async function deleteCollaborator(
   username: string,
   sessionToken: string,
 ): Promise<{ ok: boolean; status: number }> {
-  const res = await fetch(`${BASE}${collabPath(owner, repo)}/${enc(username)}`, {
+  const res = await safeFetch(`${BASE}${collabPath(owner, repo)}/${enc(username)}`, {
     method: "DELETE",
     headers: { authorization: `Bearer ${sessionToken}` },
     cache: "no-store",
@@ -394,7 +410,7 @@ export async function deleteRepo(
   repo: string,
   sessionToken: string,
 ): Promise<{ ok: boolean; status: number }> {
-  const res = await fetch(`${BASE}/api/repos/${enc(owner)}/${enc(repo)}`, {
+  const res = await safeFetch(`${BASE}/api/repos/${enc(owner)}/${enc(repo)}`, {
     method: "DELETE",
     headers: { authorization: `Bearer ${sessionToken}` },
     cache: "no-store",
@@ -413,7 +429,7 @@ export async function getPendingTransfer(
   repo: string,
   sessionToken: string,
 ): Promise<TransferOffer | null> {
-  const res = await fetch(`${BASE}${transferPath(owner, repo)}`, {
+  const res = await safeFetch(`${BASE}${transferPath(owner, repo)}`, {
     headers: { authorization: `Bearer ${sessionToken}` },
     cache: "no-store",
   });
@@ -427,7 +443,7 @@ export async function proposeTransfer(
   to: string,
   sessionToken: string,
 ): Promise<{ ok: boolean; status: number; error?: string }> {
-  const res = await fetch(`${BASE}${transferPath(owner, repo)}`, {
+  const res = await safeFetch(`${BASE}${transferPath(owner, repo)}`, {
     method: "POST",
     headers: { "content-type": "application/json", authorization: `Bearer ${sessionToken}` },
     body: JSON.stringify({ to }),
@@ -443,7 +459,7 @@ export async function cancelTransfer(
   repo: string,
   sessionToken: string,
 ): Promise<{ ok: boolean; status: number }> {
-  const res = await fetch(`${BASE}${transferPath(owner, repo)}`, {
+  const res = await safeFetch(`${BASE}${transferPath(owner, repo)}`, {
     method: "DELETE",
     headers: { authorization: `Bearer ${sessionToken}` },
     cache: "no-store",
@@ -452,7 +468,7 @@ export async function cancelTransfer(
 }
 
 export async function listTransfers(sessionToken: string): Promise<PendingTransfer[]> {
-  const res = await fetch(`${BASE}/api/transfers`, {
+  const res = await safeFetch(`${BASE}/api/transfers`, {
     headers: { authorization: `Bearer ${sessionToken}` },
     cache: "no-store",
   });
@@ -464,7 +480,7 @@ export async function acceptTransfer(
   repoId: number,
   sessionToken: string,
 ): Promise<{ ok: boolean; status: number; error?: string }> {
-  const res = await fetch(`${BASE}/api/transfers/${repoId}/accept`, {
+  const res = await safeFetch(`${BASE}/api/transfers/${repoId}/accept`, {
     method: "POST",
     headers: { authorization: `Bearer ${sessionToken}` },
     cache: "no-store",
@@ -478,7 +494,7 @@ export async function declineTransfer(
   repoId: number,
   sessionToken: string,
 ): Promise<{ ok: boolean; status: number }> {
-  const res = await fetch(`${BASE}/api/transfers/${repoId}`, {
+  const res = await safeFetch(`${BASE}/api/transfers/${repoId}`, {
     method: "DELETE",
     headers: { authorization: `Bearer ${sessionToken}` },
     cache: "no-store",
