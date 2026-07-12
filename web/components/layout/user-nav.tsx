@@ -1,6 +1,7 @@
 import Link from "next/link";
-import { currentUser } from "@/lib/session";
+import { currentUser, getSessionToken } from "@/lib/session";
 import { AccountMenu } from "@/components/layout/account-menu";
+import { InboxLink } from "@/components/layout/inbox-link";
 
 export async function UserNav() {
   const user = await currentUser();
@@ -22,5 +23,11 @@ export async function UserNav() {
       </div>
     );
   }
-  return <AccountMenu username={user.username} />;
+  const token = await getSessionToken();
+  return (
+    <div className="flex items-center gap-2">
+      {token ? <InboxLink token={token} /> : null}
+      <AccountMenu username={user.username} />
+    </div>
+  );
 }
