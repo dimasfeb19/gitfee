@@ -64,7 +64,7 @@ export function TransferInbox({
             <div className="flex shrink-0 items-center gap-3">
               <button
                 type="button"
-                disabled={busy !== null}
+                disabled={busy === o.repo_id}
                 onClick={() => void accept(o)}
                 className="rounded-md bg-accent px-3 py-1.5 text-sm font-medium text-accent-foreground disabled:opacity-50"
               >
@@ -72,7 +72,7 @@ export function TransferInbox({
               </button>
               <button
                 type="button"
-                disabled={busy !== null}
+                disabled={busy === o.repo_id}
                 onClick={() => void decline(o)}
                 className="text-sm text-danger hover:underline disabled:opacity-50"
               >
