@@ -80,7 +80,10 @@ test *FLAGS:
 # Needs docker. The db is dropped and recreated each run.
 [group("check")]
 test-pg: db-up
-    @until docker compose exec -T postgres pg_isready -U gitfee -q; do sleep 0.3; done
+    # -h forces TCP. Without it pg_isready answers over the unix socket, which
+    # the image's init-time temporary server also listens on - so a cold volume
+    # would report ready while the real server is still restarting.
+    @until docker compose exec -T postgres pg_isready -h 127.0.0.1 -U gitfee -q; do sleep 0.3; done
     @docker compose exec -T postgres psql -U gitfee -d postgres -q -c 'DROP DATABASE IF EXISTS gitfee_test'
     @docker compose exec -T postgres psql -U gitfee -d postgres -q -c 'CREATE DATABASE gitfee_test'
     @GITFEE_TEST_DATABASE_URL='postgres://gitfee:gitfee@127.0.0.1:5437/gitfee_test' cargo test -p gitfee-db
