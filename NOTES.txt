@@ -15,3 +15,21 @@ Loose ends:
   again; the outer [owner]/[repo]/layout.tsx already fetches it a third time
 - delete leaves the directory behind if the fs removal fails. The row is gone
   so it is invisible, and repos.id never repeats, but nothing sweeps it up
+- run CI against Postgres. GITFEE_TEST_DATABASE_URL is unset, so every test
+  runs sqlite. This branch adds the first pool.begin() transaction over
+  AnyPool (gitfee-db/src/transfer.rs) and the first untyped-literal SELECT 1
+  - both were verified against Postgres by source inspection only
+- no root error boundary in web. authMe and listTransfers (web/lib/api.ts) do
+  a bare await fetch; a connection failure throws rather than returning.
+  UserNav runs on every page, so a backend outage takes down every page for
+  signed-in users. Needs a web/app/global-error.tsx and a fetch wrapper
+- now() is duplicated 7 times in gitfee-db (repo/user/session/token/key/
+  collab/transfer). Past the point where duplication is cheaper than
+  extraction - move it to db.rs
+- CollabRole conflates the ladder with grantable roles. It now includes
+  "owner", which is legal for viewer_access but never for Collaborator.role
+  or putCollaborator. A GrantableRole = Exclude<CollabRole, "owner"> would
+  make the type honest
+- repo-summary fan-out. The settings layout adds a 4th getRepoSummary per
+  render, and InboxLink adds an uncached /api/transfers call to every page
+  render for signed-in users
