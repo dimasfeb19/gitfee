@@ -2,9 +2,9 @@
 
 import { useState } from "react";
 import { useRouter } from "next/navigation";
-import type { CollabRole, Collaborator } from "@/lib/api";
+import type { GrantableRole, Collaborator } from "@/lib/api";
 
-const ROLES: CollabRole[] = ["read", "write", "admin"];
+const ROLES: GrantableRole[] = ["read", "write", "admin"];
 
 export function CollaboratorManager({
   owner,
@@ -17,13 +17,13 @@ export function CollaboratorManager({
 }) {
   const router = useRouter();
   const [username, setUsername] = useState("");
-  const [role, setRole] = useState<CollabRole>("read");
+  const [role, setRole] = useState<GrantableRole>("read");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
   const base = `/api/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/collaborators`;
 
-  async function grant(name: string, next: CollabRole) {
+  async function grant(name: string, next: GrantableRole) {
     setBusy(true);
     setError(null);
     const res = await fetch(`${base}/${encodeURIComponent(name)}`, {
@@ -70,7 +70,7 @@ export function CollaboratorManager({
         />
         <select
           value={role}
-          onChange={(e) => setRole(e.target.value as CollabRole)}
+          onChange={(e) => setRole(e.target.value as GrantableRole)}
           className="rounded-md border border-border bg-transparent px-3 py-2 text-sm text-foreground"
         >
           {ROLES.map((r) => (
@@ -99,7 +99,7 @@ export function CollaboratorManager({
                 <select
                   value={c.role}
                   disabled={busy}
-                  onChange={(e) => void grant(c.username, e.target.value as CollabRole)}
+                  onChange={(e) => void grant(c.username, e.target.value as GrantableRole)}
                   className="rounded-md border border-border bg-transparent px-2 py-1 text-sm text-foreground"
                 >
                   {ROLES.map((r) => (

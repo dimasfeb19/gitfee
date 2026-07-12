@@ -3,6 +3,11 @@ const BASE = process.env.GITFEE_API_URL ?? "http://127.0.0.1:8080";
 export type RepoRef = { owner: string; name: string };
 export type CollabRole = "read" | "write" | "admin" | "owner";
 
+/** A role you can actually grant. `owner` is derived from repo ownership - it
+ *  is never stored on a collaborator row, and four layers reject an attempt to
+ *  grant it. Keeping it out of the type stops the code from claiming otherwise. */
+export type GrantableRole = Exclude<CollabRole, "owner">;
+
 // `viewer_access` is an ordered ladder, so compare it as one. Exact equality
 // against "admin" was only ever correct while admin was the top rung.
 const RANK: Record<CollabRole, number> = { read: 1, write: 2, admin: 3, owner: 4 };
@@ -15,7 +20,7 @@ export type RepoSummary = {
   tags: string[];
   viewer_access: CollabRole;
 };
-export type Collaborator = { username: string; role: CollabRole };
+export type Collaborator = { username: string; role: GrantableRole };
 export type EntryKind = "blob" | "tree";
 export type TreeEntry = { name: string; kind: EntryKind; size: number };
 export type BlobContent = {
@@ -377,7 +382,7 @@ export async function putCollaborator(
   owner: string,
   repo: string,
   username: string,
-  role: CollabRole,
+  role: GrantableRole,
   sessionToken: string,
 ): Promise<{ ok: boolean; status: number; error?: string }> {
   const res = await safeFetch(`${BASE}${collabPath(owner, repo)}/${enc(username)}`, {
