@@ -28,6 +28,18 @@ Loose ends:
 - test-pg leaks a schema per test into whatever database it is pointed at. The
   recipe drops and recreates gitfee_test each run so it never accumulates there,
   but exporting GITFEE_TEST_DATABASE_URL and running cargo test by hand will
+  pile up 54 schemas per run, forever
+- redis_session.rs's redis_roundtrip_when_available is the same opt-in,
+  silently-skipping shape that mem_db() just replaced. compose already ships
+  redis on 6399; it wants the same treatment
+- an anonymous visitor hitting an outage lands in app/error.tsx ("Something
+  went wrong"), not global-error.tsx ("Can't reach gitfee"), because the root
+  layout only calls the API when there is a session cookie. Both are handled;
+  only one names the cause
+- a client component fetching a BFF route during an outage gets a 500 from the
+  route (ApiUnreachable is uncaught there). Every call site checks res.ok, so
+  the user sees an inline error, never a crash - but "no keys" reads as empty
+  rather than unreachable. A BFF-wide ApiUnreachable -> 503 convention would fix it
 - organizations will collide with Access::Owner. It is derived from
   repos.owner_id, a user id; an org-owned repo has no single user owner, so
   "owner" becomes "an owner of the org that owns the repo" - a second lookup and

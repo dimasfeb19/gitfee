@@ -51,8 +51,10 @@ export class ApiUnreachable extends Error {}
 async function safeFetch(input: string, init?: RequestInit): Promise<Response> {
   try {
     return await fetch(input, init);
-  } catch {
-    throw new ApiUnreachable(input);
+  } catch (e) {
+    // Keep the cause: without it the log says only the url, and a refused
+    // connection, a DNS failure and a TLS failure all read the same.
+    throw new ApiUnreachable(input, { cause: e });
   }
 }
 
