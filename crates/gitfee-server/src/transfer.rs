@@ -50,10 +50,11 @@ async fn propose(
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         // The recipient vanished between find_user_by_name and here.
         Err(DbError::NotFound) => err(StatusCode::NOT_FOUND, "user_not_found"),
-        // name_taken is unreachable from propose now (the pre-check moved to
-        // accept, where the person who learns of the collision can fix it),
-        // but it is still a correct mapping if this ever fires.
-        Err(DbError::Conflict) => err(StatusCode::CONFLICT, "name_taken"),
+        // The only Conflict propose_transfer raises is a self-transfer, which
+        // the check above already caught. A name collision no longer reaches
+        // here at all: it belongs to accept, where the person who learns of it
+        // is the one who can rename.
+        Err(DbError::Conflict) => err(StatusCode::BAD_REQUEST, "already_the_owner"),
         Err(_) => err(StatusCode::INTERNAL_SERVER_ERROR, "internal"),
     }
 }
@@ -218,6 +219,27 @@ mod tests {
 
         let (r, _) = state.db.find_repo_visible_to("alice", "site", Some(alice.id)).await.unwrap().unwrap();
         assert_eq!(r.owner_id, alice.id);
+    }
+
+    #[tokio::test]
+    async fn a_stranger_cannot_decline_someone_elses_offer() {
+        // 404, never 403: declining an offer that is not yours must not tell
+        // you it exists. And it must leave the offer standing.
+        let tmp = TempDir::new().unwrap();
+        let state = test_app_state(Store::new(tmp.path()), PushConfig::disabled()).await;
+        let alice = state.db.create_user("alice", "a@e.co", "p").await.unwrap();
+        let bob = state.db.create_user("bob", "b@e.co", "p").await.unwrap();
+        let carol = state.db.create_user("carol", "c@e.co", "p").await.unwrap();
+        let repo = state.db.create_repo(alice.id, "site", "public").await.unwrap();
+        state.db.propose_transfer(&repo, bob.id).await.unwrap();
+
+        let carol_tok = state.sessions.create(carol.id, 3600).await.unwrap();
+        let uri = format!("/api/transfers/{}", repo.id);
+        let res = send(&state, "DELETE", &uri, Some(&carol_tok), "").await;
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+
+        // Carol's decline must not have withdrawn the offer meant for bob.
+        assert_eq!(state.db.find_transfer(repo.id).await.unwrap(), Some(bob.id));
     }
 
     #[tokio::test]

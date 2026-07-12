@@ -33,7 +33,7 @@ export function TransferRepo({
     setBusy(false);
     if (!res.ok) {
       const data = (await res.json().catch(() => ({}))) as { error?: string };
-      setError(messageFor(res.status, data.error, to.trim(), repo));
+      setError(messageFor(res.status, data.error, to.trim()));
       return;
     }
     setTo("");
@@ -106,10 +106,12 @@ export function TransferRepo({
   );
 }
 
-function messageFor(status: number, slug: string | undefined, to: string, repo: string): string {
+// A name collision is deliberately not reported here. Propose cannot return it:
+// telling the sender that the recipient owns a repo by that name would leak the
+// existence of a private one. The recipient hears about it when they accept.
+function messageFor(status: number, slug: string | undefined, to: string): string {
   if (slug === "user_not_found" || status === 404) return `There's no user named ${to}.`;
   if (slug === "already_the_owner") return "You already own this repository.";
-  if (slug === "name_taken") return `${to} already has a repository named ${repo}.`;
   if (status === 401) return "Your session expired. Sign in again.";
   return "Could not offer this repository.";
 }

@@ -113,8 +113,10 @@ impl Db {
     /// I/O: the repo's path is derived from its id, which does not change.
     ///
     /// `DbError::NotFound` means there is no offer for this repo addressed to
-    /// this user. `DbError::Conflict` means the recipient now has a repo of that
-    /// name - they can create one in the window between the offer and the accept.
+    /// this user. `DbError::Conflict` means the recipient already has a repo of
+    /// that name. This is the only place a name collision is caught: propose
+    /// deliberately does not check, because a 409 there would tell the sender
+    /// whether the recipient owns a repo by that name - including a private one.
     pub async fn accept_transfer(&self, repo_id: i64, recipient_id: i64) -> Result<(), DbError> {
         let mut tx = self.pool.begin().await?;
 
