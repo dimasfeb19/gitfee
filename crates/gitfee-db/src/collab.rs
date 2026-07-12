@@ -87,7 +87,7 @@ impl Db {
 #[cfg(test)]
 mod tests {
     use crate::access::Access;
-    use crate::db::tests::mem_db;
+    use crate::db::{rebind, tests::mem_db};
     use crate::error::DbError;
 
     #[tokio::test]
@@ -172,7 +172,10 @@ mod tests {
         let alice = db.create_user("alice", "a@e.co", "p").await.unwrap();
         let bob = db.create_user("bob", "b@e.co", "p").await.unwrap();
         let repo = db.create_repo(alice.id, "site", "private").await.unwrap();
-        sqlx::query("INSERT INTO collaborators (repo_id, user_id, role, created_at) VALUES (?, ?, 'superuser', 0)")
+        sqlx::query(&rebind(
+            "INSERT INTO collaborators (repo_id, user_id, role, created_at) VALUES (?, ?, 'superuser', 0)",
+            db.kind,
+        ))
             .bind(repo.id)
             .bind(bob.id)
             .execute(&db.pool)
