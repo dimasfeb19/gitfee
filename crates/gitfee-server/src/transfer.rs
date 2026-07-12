@@ -14,7 +14,7 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         .route(
             "/api/repos/{owner}/{repo}/transfer",
-            post(propose).delete(cancel),
+            post(propose).delete(cancel).get(pending),
         )
         .route("/api/transfers", get(inbox))
         .route("/api/transfers/{repo_id}/accept", post(accept))
@@ -59,6 +59,23 @@ async fn cancel(State(state): State<AppState>, OwnerRepo(repo): OwnerRepo) -> Re
     // collaborator who was never one.
     match state.db.cancel_transfer(repo.id).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(_) => err(StatusCode::INTERNAL_SERVER_ERROR, "internal"),
+    }
+}
+
+/// Who this repo is currently offered to, for the owner's benefit. `null` when
+/// there is no offer standing.
+async fn pending(State(state): State<AppState>, OwnerRepo(repo): OwnerRepo) -> Response {
+    let to = match state.db.find_transfer(repo.id).await {
+        Ok(Some(id)) => id,
+        Ok(None) => return (StatusCode::OK, Json(serde_json::Value::Null)).into_response(),
+        Err(_) => return err(StatusCode::INTERNAL_SERVER_ERROR, "internal"),
+    };
+    match state.db.find_user(to).await {
+        Ok(Some(u)) => (StatusCode::OK, Json(json!({ "to": u.username }))).into_response(),
+        // The recipient's account is gone, so the offer can never be accepted.
+        // Report it as absent rather than inventing a name for it.
+        Ok(None) => (StatusCode::OK, Json(serde_json::Value::Null)).into_response(),
         Err(_) => err(StatusCode::INTERNAL_SERVER_ERROR, "internal"),
     }
 }
@@ -250,5 +267,40 @@ mod tests {
         let res = send(&state, "DELETE", &uri, Some(&bob_tok), "").await;
         assert_eq!(res.status(), StatusCode::NO_CONTENT);
         assert_eq!(state.db.find_transfer(repo.id).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn the_owner_sees_who_the_repo_was_offered_to() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_app_state(Store::new(tmp.path()), PushConfig::disabled()).await;
+        let alice = state.db.create_user("alice", "a@e.co", "p").await.unwrap();
+        let bob = state.db.create_user("bob", "b@e.co", "p").await.unwrap();
+        let repo = state.db.create_repo(alice.id, "site", "public").await.unwrap();
+        let alice_tok = state.sessions.create(alice.id, 3600).await.unwrap();
+
+        let before = send(&state, "GET", "/api/repos/alice/site/transfer", Some(&alice_tok), "").await;
+        assert_eq!(before.status(), StatusCode::OK);
+        assert_eq!(json(before).await, serde_json::Value::Null);
+
+        state.db.propose_transfer(&repo, bob.id).await.unwrap();
+        let after = json(send(&state, "GET", "/api/repos/alice/site/transfer", Some(&alice_tok), "").await).await;
+        assert_eq!(after["to"], "bob");
+    }
+
+    #[tokio::test]
+    async fn an_admin_collaborator_cannot_see_the_pending_offer() {
+        // Same gate as propose: who the repo is being handed to is the owner's business.
+        let tmp = TempDir::new().unwrap();
+        let state = test_app_state(Store::new(tmp.path()), PushConfig::disabled()).await;
+        let alice = state.db.create_user("alice", "a@e.co", "p").await.unwrap();
+        let bob = state.db.create_user("bob", "b@e.co", "p").await.unwrap();
+        let carol = state.db.create_user("carol", "c@e.co", "p").await.unwrap();
+        let repo = state.db.create_repo(alice.id, "site", "public").await.unwrap();
+        state.db.upsert_collaborator(&repo, bob.id, Access::Admin).await.unwrap();
+        state.db.propose_transfer(&repo, carol.id).await.unwrap();
+
+        let bob_tok = state.sessions.create(bob.id, 3600).await.unwrap();
+        let res = send(&state, "GET", "/api/repos/alice/site/transfer", Some(&bob_tok), "").await;
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
     }
 }
